@@ -67,7 +67,12 @@ class NotfallActivity : Activity() {
                 topMargin = (32 * dp).toInt()
             })
         }
+        // Edge-to-edge (targetSdk 36): Rot bis unter die Leisten, Text und "Verstanden" nicht unter
+        // Kamerausschnitt oder Gestenleiste (commons Rand); helle Symbole auf dem roten Grund
+        val pad = (24 * dp).toInt()
+        ch.rosenweg4303.cloud.Rand.anwenden(inhalt, pad, (48 * dp).toInt(), pad, (48 * dp).toInt())
         setContentView(inhalt)
+        ch.rosenweg4303.cloud.Rand.leistenSymbole(this, hell = true)
     }
 
     override fun onDestroy() {
