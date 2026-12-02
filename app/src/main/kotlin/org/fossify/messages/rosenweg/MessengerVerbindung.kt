@@ -65,7 +65,6 @@ class MessengerVerbindung : Service() {
         private const val AKTION_BESTAETIGEN = "ch.rosenweg4303.messages.VERLAUF_BESTAETIGEN"
         private const val AKTION_ABLEHNEN = "ch.rosenweg4303.messages.VERLAUF_ABLEHNEN"
         private const val EXTRA_ANFRAGE_ID = "anfrage_id"
-        private const val EXTRA_ANFRAGE_NOTIF = "anfrage_notif"
         private const val KANAL_SICHERHEIT = "rw_sicherheit"
         private const val NOTIF_WARTEN = 4304
         private const val VERZEICHNIS_ALTER_MS = 60 * 60 * 1000L
@@ -229,10 +228,13 @@ class MessengerVerbindung : Service() {
         starteVordergrund()
         val senden = intent?.action == AKTION_SENDEN
         val entscheid = intent?.action?.takeIf { it == AKTION_BESTAETIGEN || it == AKTION_ABLEHNEN }
+        // ID aus der Data-URI (rosenweg://verlauf/<id>/confirm|deny) muss zum Extra passen und die Aktion zum URI-Ende
+        val pfad = intent?.data?.takeIf { it.scheme == "rosenweg" && it.host == "verlauf" }?.pathSegments
         val anfrageId = intent?.getStringExtra(EXTRA_ANFRAGE_ID)
-        val anfrageNotif = intent?.getIntExtra(EXTRA_ANFRAGE_NOTIF, 0) ?: 0
-        if (entscheid != null && anfrageId != null) {
-            arbeiter.execute { entscheideAnfrage(anfrageId, entscheid == AKTION_BESTAETIGEN, anfrageNotif) }
+        if (entscheid != null && pfad != null && pfad.size == 2 && anfrageId != null && pfad[0] == anfrageId &&
+            pfad[1] == (if (entscheid == AKTION_BESTAETIGEN) "confirm" else "deny")
+        ) {
+            arbeiter.execute { entscheideAnfrage(anfrageId, entscheid == AKTION_BESTAETIGEN) }
         }
         arbeiter.execute {
             if (verbunden) {
@@ -375,7 +377,7 @@ class MessengerVerbindung : Service() {
             schluessel = s
             val deviceId = s.geraeteId
             try {
-                api.registriereGeraet(deviceId, "Rosenweg Messenger (${Build.MODEL})", s.oeffentlichRoh)
+                api.registriereGeraet(deviceId, "Rosenweg Messenger (${Build.MODEL})", s.oeffentlichRoh, RwGeraeteSignatur.oeffentlichRoh(deviceId))
             } catch (e: RosenwegApi.HttpFehler) {
                 if (RwZurueckhalten.istAbgelehnt(e.code)) throw e   // nicht noch /api/token hinterher
                 Log.w(TAG, "Geraet nicht registriert", e)
@@ -719,39 +721,79 @@ class MessengerVerbindung : Service() {
         }
     }
 
-    private fun aktionIntent(aktion: String, anfrage: RwVerlaufAnfrage, requestCode: Int): PendingIntent =
-        PendingIntent.getService(
-            this, requestCode,
+    /** Angezeigte Anfragen (Benachrichtigungs-ID = Anfrage-ID.hashCode): nur diese lassen sich entscheiden. */
+    private val angezeigteAnfragen = java.util.concurrent.ConcurrentHashMap<String, RwVerlaufAnfrage>()
+
+    /**
+     * Eigener PendingIntent je Anfrage UND Aktion: die Anfrage-ID steckt in der Data-URI
+     * (rosenweg://verlauf/<id>/confirm|deny), der requestCode ist je ID/Aktion eindeutig, damit eine
+     * zweite Anfrage die Intents der ersten nicht ueberschreibt.
+     */
+    private fun aktionIntent(aktion: String, anfrage: RwVerlaufAnfrage): PendingIntent {
+        val art = if (aktion == AKTION_BESTAETIGEN) "confirm" else "deny"
+        val code = anfrage.id.hashCode() * 2 + (if (art == "confirm") 1 else 0)
+        return PendingIntent.getService(
+            this, code,
             Intent(this, MessengerVerbindung::class.java).setAction(aktion)
-                .putExtra(EXTRA_ANFRAGE_ID, anfrage.id).putExtra(EXTRA_ANFRAGE_NOTIF, anfrage.id.hashCode()),
+                .setData(android.net.Uri.parse("rosenweg://verlauf/${android.net.Uri.encode(anfrage.id)}/$art"))
+                .putExtra(EXTRA_ANFRAGE_ID, anfrage.id),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+    }
 
-    /** Anderes Geraet dieser Person fragt nach Verlauf: Warnung (fester Text) zuerst, dann Geraet/Zeit/Fingerprint. */
+    /** Anderes Geraet dieser Person fragt nach Verlauf: Warnung (fester Text) zuerst, dann Geraet/Zeit/Fingerprint (lokal berechnet). */
     private fun zeigeAnfrage(a: RwVerlaufAnfrage) {
+        if (a.geraeteId.startsWith("hist-")) return
+        val fp = try {
+            RwFingerprint.kurz(a.pubkey)
+        } catch (e: Exception) {
+            return
+        }
+        angezeigteAnfragen[a.id] = a
         val zeit = if (a.erstelltMs > 0) java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(a.erstelltMs)) else "?"
         val text = "Nur bestätigen, wenn du dich gerade selbst auf einem neuen Gerät angemeldet hast.\n" +
-            "Gerät: ${a.label ?: "unbekannt"}\nZeit: $zeit\nSchlüssel: ${a.fingerprint}"
+            "Gerät: ${a.label ?: "unbekannt"}\nZeit: $zeit\nSchlüssel: $fp"
         zeigeHinweis(
             a.id.hashCode(), "Neues Gerät will deinen Verlauf sehen", text,
             listOf(
-                "Bestätigen" to aktionIntent(AKTION_BESTAETIGEN, a, 1),
-                "Ablehnen" to aktionIntent(AKTION_ABLEHNEN, a, 2),
+                "Bestätigen" to aktionIntent(AKTION_BESTAETIGEN, a),
+                "Ablehnen" to aktionIntent(AKTION_ABLEHNEN, a),
             )
         )
     }
 
-    /** Knopf in der Benachrichtigung: entscheiden; nur nach Bestaetigen den eigenen Verlauf nachschieben. */
-    private fun entscheideAnfrage(id: String, bestaetigen: Boolean, notifId: Int) {
-        notificationManagerOderNull()?.cancel(notifId)
+    /**
+     * Knopf in der Benachrichtigung. Die ID aus der Data-URI muss zu Extra UND zu einer wirklich angezeigten
+     * Anfrage passen (sonst wird nachgeladen, sonst abgebrochen). Entscheid mit Besitzbeweis: Server-Nonce,
+     * Signatur ueber Anfrage, Entscheid, Nonce, LOKAL berechneten Fingerprint und eigene Geraete-ID.
+     * Nur nach Bestaetigen: Verlauf NUR an dieses eine Geraet nachschieben.
+     */
+    private fun entscheideAnfrage(id: String, bestaetigen: Boolean) {
         val k = konto ?: return
         val s = schluessel ?: return
+        val a = angezeigteAnfragen[id]
+            ?: try {
+                RosenwegApi(k).offeneAnfragen(s.geraeteId).firstOrNull { it.id == id }
+            } catch (e: Exception) {
+                null
+            }
+        if (a == null || a.id != id) {
+            Log.w(TAG, "Verlaufsanfrage $id unbekannt - keine Entscheidung")
+            notificationManagerOderNull()?.cancel(id.hashCode())
+            return
+        }
+        notificationManagerOderNull()?.cancel(a.id.hashCode())
         try {
-            RosenwegApi(k).anfrageEntscheiden(id, s.geraeteId, bestaetigen)
-            if (bestaetigen) schiebeBackfill(erzwingen = true)
+            val api = RosenwegApi(k)
+            val fp = RwFingerprint.kurz(a.pubkey)
+            val nonce = api.anfrageChallenge(a.id, s.geraeteId)
+            val text = RwFingerprint.entscheidText(a.id, if (bestaetigen) "confirm" else "deny", nonce, fp, s.geraeteId)
+            api.anfrageEntscheiden(a.id, s.geraeteId, bestaetigen, nonce, RwGeraeteSignatur.signiere(s.geraeteId, text))
+            angezeigteAnfragen.remove(a.id)
+            if (bestaetigen) schiebeBackfill(nur = a)
         } catch (e: Exception) {
             Log.w(TAG, "Verlaufsanfrage nicht entschieden", e)
-            zeigeHinweis(notifId, "Verlaufsanfrage", "Die Anfrage ist nicht mehr offen oder nicht erreichbar.")
+            zeigeHinweis(a.id.hashCode(), "Verlaufsanfrage", "Die Anfrage ist nicht mehr offen oder nicht erreichbar.")
         }
     }
 
@@ -773,7 +815,7 @@ class MessengerVerbindung : Service() {
             val e = RosenwegApi(k).verlaufAnfragen(s.geraeteId)
             when (e.status) {
                 "open" -> {
-                    val fp = e.anfrage?.fingerprint ?: ""
+                    val fp = RwFingerprint.kurz(s.oeffentlichRoh)   // eigener Schluessel, lokal berechnet
                     if (prefs.getString("anfrage_gezeigt", null) != e.anfrage?.id) {
                         prefs.edit().putString("anfrage_gezeigt", e.anfrage?.id).apply()
                         zeigeHinweis(NOTIF_WARTEN, "Verlauf", "Warte auf Bestätigung durch dein anderes Gerät …\nSchlüssel: $fp")
@@ -825,17 +867,23 @@ class MessengerVerbindung : Service() {
      * Geraete des Gegenuebers (zuletzt gesehen < 45 Tage) neu verschluesseln und unter
      * /api/link/backfill ablegen. Wasserzeichen je (Chat, Geraet); hoechstens stuendlich.
      */
-    private fun schiebeBackfill(erzwingen: Boolean = false) {
+    private fun schiebeBackfill(nur: RwVerlaufAnfrage? = null) {
         val jetzt = System.currentTimeMillis()
-        if (!erzwingen && jetzt - backfillGeschoben < 60 * 60_000) return
-        backfillGeschoben = jetzt
+        // nur != null: gerade bestaetigt, NUR an dieses eine Geraet (und diesen Schluessel) nachschieben
+        if (nur == null) {
+            if (jetzt - backfillGeschoben < 60 * 60_000) return
+            backfillGeschoben = jetzt
+        }
         val k = konto ?: return
         val s = schluessel ?: return
         val api = RosenwegApi(k)
         val grenze = jetzt - 45L * 24 * 60 * 60_000
         val prefs = getSharedPreferences("rosenweg_backfill_${k.userId}", MODE_PRIVATE)
         val eigene = try {
-            api.eigeneGeraete().filter { it.deviceId != s.geraeteId && (it.lastSeen == null || it.lastSeen >= grenze) }
+            api.eigeneGeraete().filter {
+                !it.deviceId.startsWith("hist-") && it.deviceId != s.geraeteId && (it.lastSeen == null || it.lastSeen >= grenze) &&
+                    (nur == null || (it.deviceId == nur.geraeteId && it.pubkey == nur.pubkey))
+            }
         } catch (e: Exception) {
             Log.w(TAG, "eigene Geraete nicht abrufbar", e)
             emptyList()
@@ -843,7 +891,7 @@ class MessengerVerbindung : Service() {
         for (chat in chatsNachId.values.filter { it.kind == "dm" }) {
             val partner = speicher.dmPartner(chat)
             val fremde = try {
-                partner?.let { geraeteVon(it) }?.filter { (it.lastSeen == null || it.lastSeen >= grenze) } ?: emptyList()
+                if (nur != null) emptyList() else partner?.let { geraeteVon(it) }?.filter { !it.deviceId.startsWith("hist-") && (it.lastSeen == null || it.lastSeen >= grenze) } ?: emptyList()
             } catch (e: Exception) {
                 Log.w(TAG, "Geraete des Gegenuebers nicht abrufbar", e)
                 emptyList()
@@ -859,6 +907,20 @@ class MessengerVerbindung : Service() {
                 val wm = prefs.getLong(wmKey, 0L)
                 if (wm >= maxId) continue
                 val offen = lesbar.filter { (it.serverId ?: 0L) > wm }
+                // Direkt vor dem Verschluesseln: aktueller Schluessel des Zielgeraets frisch vom Server noch derselbe
+                // (bei Bestaetigung zusaetzlich: lokal berechneter Fingerprint gleich dem bestaetigten)?
+                val besitzer = if (eigene.any { it.deviceId == ziel.deviceId }) k.userId else partner ?: continue
+                val frisch = try {
+                    api.schluessel(besitzer).reversed().distinctBy { it.deviceId }.firstOrNull { it.deviceId == ziel.deviceId }?.pubkey
+                } catch (e: Exception) {
+                    null
+                }
+                if (frisch == null || frisch != ziel.pubkey ||
+                    (nur != null && RwFingerprint.kurz(frisch) != RwFingerprint.kurz(nur.pubkey))
+                ) {
+                    Log.w(TAG, "Schluessel von ${ziel.deviceId.take(12)}… hat sich geaendert - kein Nachschieben")
+                    continue
+                }
                 try {
                     for (teil in offen.chunked(200)) {
                         val eintraege = teil.mapNotNull { m ->
@@ -875,7 +937,7 @@ class MessengerVerbindung : Service() {
                                 put("ciphertext", parseJson(buendel)!!)
                             }
                         }
-                        if (eintraege.isNotEmpty()) api.backfillSenden(ziel.deviceId, JsonArray(eintraege).toString())
+                        if (eintraege.isNotEmpty()) api.backfillSenden(ziel.deviceId, ziel.pubkey, JsonArray(eintraege).toString())
                     }
                     prefs.edit().putLong(wmKey, maxId).apply()
                     Log.i(TAG, "Verlauf ${chat.id}: ${offen.size} DMs fuer Geraet ${ziel.deviceId.take(12)}… abgelegt")

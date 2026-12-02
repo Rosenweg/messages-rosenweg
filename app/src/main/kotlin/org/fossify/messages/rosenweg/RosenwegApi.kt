@@ -47,10 +47,20 @@ class RosenwegApi(private val konto: RosenwegKonto) {
     fun offeneAnfragen(deviceId: String): List<RwVerlaufAnfrage> =
         parseOffeneAnfragen(anfrage("GET", "/api/link/requests?deviceId=${enc(deviceId)}"))
 
-    fun anfrageEntscheiden(id: String, deviceId: String, bestaetigen: Boolean) {
+    /** Einmal-Nonce fuer eine Entscheidung (Besitzbeweis des bestaetigenden Geraets). */
+    fun anfrageChallenge(id: String, deviceId: String): String {
+        val o = parseJson(anfrage("POST", "/api/link/requests/${enc(id)}/challenge", buildJsonObject { put("deviceId", deviceId) }.toString())) as? JsonObject
+        return o?.str("nonce") ?: throw IOException("nonce: fehlt")
+    }
+
+    /** signatur = ECDSA (DER, Base64) ueber RwFingerprint.entscheidText(...) */
+    fun anfrageEntscheiden(id: String, deviceId: String, bestaetigen: Boolean, nonce: String, signatur: String) {
         anfrage("POST", "/api/link/requests/${enc(id)}/decision", buildJsonObject {
             put("deviceId", deviceId)
             put("decision", if (bestaetigen) "confirm" else "deny")
+            put("nonce", nonce)
+            put("signature", signatur)
+            put("sigFormat", "der")
         }.toString())
     }
 
@@ -59,11 +69,12 @@ class RosenwegApi(private val konto: RosenwegKonto) {
     fun mitglieder(chatId: String): List<String> = parseMitglieder(anfrage("GET", "/api/conversations/${enc(chatId)}/members"))
 
     /** Geraet + oeffentlichen Schluessel registrieren (idempotent, setzt last_seen). */
-    fun registriereGeraet(deviceId: String, label: String, pubkey: String) {
+    fun registriereGeraet(deviceId: String, label: String, pubkey: String, sigPubkey: String) {
         anfrage("POST", "/api/devices", buildJsonObject {
             put("deviceId", deviceId)
             put("label", label)
             put("pubkey", pubkey)
+            put("sigPubkey", sigPubkey)
             put("alg", RwKrypto.ALG)
         }.toString())
     }
@@ -77,8 +88,11 @@ class RosenwegApi(private val konto: RosenwegKonto) {
         parseBackfill(anfrage("GET", "/api/link/backfill?deviceId=${enc(deviceId)}"))
 
     /** entriesJson = JSON-Liste [{convId, origMsgId, senderId, createdAt, ciphertext}] */
-    fun backfillSenden(zielGeraet: String, entriesJson: String) {
-        anfrage("POST", "/api/link/backfill", """{"targetDeviceId":${kotlinx.serialization.json.JsonPrimitive(zielGeraet)},"entries":$entriesJson}""")
+    fun backfillSenden(zielGeraet: String, zielSchluessel: String, entriesJson: String) {
+        anfrage(
+            "POST", "/api/link/backfill",
+            """{"targetDeviceId":${kotlinx.serialization.json.JsonPrimitive(zielGeraet)},"targetPubkey":${kotlinx.serialization.json.JsonPrimitive(zielSchluessel)},"entries":$entriesJson}"""
+        )
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")

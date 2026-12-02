@@ -626,18 +626,31 @@ sealed class RwInbox {
     data class VerlaufEntscheid(val entscheid: String, val anfrage: RwVerlaufAnfrage) : RwInbox()
 }
 
-/** Verlaufsanfrage eines Geraets; label ist bereits bereinigt (RwText.sicher), fingerprint vom Server. */
+/** Verlaufsanfrage eines Geraets; label ist bereinigt (RwText.sicher). Der Fingerprint wird IMMER lokal aus pubkey berechnet. */
 data class RwVerlaufAnfrage(
     val id: String,
     val geraeteId: String,
     val label: String?,
-    val fingerprint: String,
+    val pubkey: String,
     val erstelltMs: Long,
     val status: String,
 )
 
 /** Ergebnis von POST /api/link/requests: status none | open | confirmed */
 data class RwAnfrageErgebnis(val status: String, val anfrage: RwVerlaufAnfrage?)
+
+/** Kurzform des Schluessel-Fingerabdrucks: SHA-256 ueber den rohen oeffentlichen Schluessel, 16 Hex in 4er-Gruppen (wie Server/PWA). */
+object RwFingerprint {
+    fun kurz(pubkeyB64: String): String {
+        val h = java.security.MessageDigest.getInstance("SHA-256").digest(Base64.getDecoder().decode(pubkeyB64))
+            .joinToString("") { "%02X".format(it) }.substring(0, 16)
+        return h.chunked(4).joinToString(" ")
+    }
+
+    /** Zu signierender Text einer Entscheidung (identisch zu message-store/history.js) */
+    fun entscheidText(anfrageId: String, entscheid: String, nonce: String, fingerprint: String, geraeteId: String) =
+        listOf("rw-history-decision-v1", anfrageId, entscheid, nonce, fingerprint, geraeteId).joinToString("|")
+}
 
 /** Anzeigetext aus Fremdeingabe (z. B. Geraetename): Steuer-, Format- (Bidi) und Zeilentrenner-Zeichen raus, kuerzen. */
 object RwText {
@@ -667,7 +680,7 @@ fun parseVerlaufAnfrage(o: JsonObject): RwVerlaufAnfrage? {
         id = id,
         geraeteId = geraet,
         label = RwText.sicher(o.str("label")),
-        fingerprint = RwText.sicher(o.str("fingerprint"), 24) ?: "",
+        pubkey = o.str("pubkey") ?: return null,
         erstelltMs = o.str("createdAt")?.let { try { Instant.parse(it).toEpochMilli() } catch (_: Exception) { null } } ?: 0L,
         status = o.str("status") ?: "open",
     )

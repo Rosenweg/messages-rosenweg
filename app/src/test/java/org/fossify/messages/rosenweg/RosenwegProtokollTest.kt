@@ -204,15 +204,15 @@ class RosenwegVerlaufSeiteTest {
 
     @Test
     fun inboxVerlaufsanfrageUndEntscheid() {
-        val a = """{"type":"history-request","id":"7","deviceId":"dev_x","label":"Pi\u202Exel\n8","fingerprint":"AAAA BBBB CCCC DDDD","createdAt":"2026-12-02T10:00:00.000Z","status":"open"}"""
+        val a = """{"type":"history-request","id":"7","deviceId":"dev_x","label":"Pi\u202Exel\n8","pubkey":"BAUG","createdAt":"2026-12-02T10:00:00.000Z","status":"open"}"""
         val i = parseInbox(a) as RwInbox.VerlaufAnfrage
         assertEquals("7", i.anfrage.id)
         assertEquals("dev_x", i.anfrage.geraeteId)
         assertEquals("Pixel8", i.anfrage.label)
-        assertEquals("AAAA BBBB CCCC DDDD", i.anfrage.fingerprint)
+        assertEquals("BAUG", i.anfrage.pubkey)
         assertTrue(i.anfrage.erstelltMs > 0)
 
-        val e = parseInbox("""{"type":"history-decided","decision":"denied","id":"7","deviceId":"dev_x","fingerprint":"AAAA BBBB CCCC DDDD"}""") as RwInbox.VerlaufEntscheid
+        val e = parseInbox("""{"type":"history-decided","decision":"denied","id":"7","deviceId":"dev_x","pubkey":"BAUG"}""") as RwInbox.VerlaufEntscheid
         assertEquals("denied", e.entscheid)
         // unvollstaendig → wie "Gespraeche" (harmloses Neuverbinden), nie ein Absturz
         assertEquals(RwInbox.Gespraeche, parseInbox("""{"type":"history-request"}"""))
@@ -221,7 +221,7 @@ class RosenwegVerlaufSeiteTest {
     @Test
     fun anfrageErgebnis() {
         assertEquals("none", parseAnfrageErgebnis("""{"status":"none","otherDevices":0}""").status)
-        val o = parseAnfrageErgebnis("""{"status":"open","request":{"id":"3","deviceId":"d","fingerprint":"F"}}""")
+        val o = parseAnfrageErgebnis("""{"status":"open","request":{"id":"3","deviceId":"d","pubkey":"BAUG"}}""")
         assertEquals("open", o.status)
         assertEquals("3", o.anfrage?.id)
         assertEquals("none", parseAnfrageErgebnis("kaputt").status)
@@ -235,5 +235,14 @@ class RosenwegVerlaufSeiteTest {
         assertEquals(40, RwText.sicher("\uD83D\uDE00".repeat(60))!!.codePointCount(0, RwText.sicher("\uD83D\uDE00".repeat(60))!!.length))
         assertNull(RwText.sicher("\u202E\u202D"))
         assertNull(RwText.sicher(null))
+    }
+
+    @Test
+    fun fingerprintUndEntscheidTextWieServer() {
+        val pub = java.util.Base64.getEncoder().encodeToString("schluessel-a".toByteArray())
+        val fp = RwFingerprint.kurz(pub)
+        assertTrue(fp, Regex("^[0-9A-F]{4}( [0-9A-F]{4}){3}$").matches(fp))
+        assertEquals(fp, RwFingerprint.kurz(pub))
+        assertEquals("rw-history-decision-v1|7|confirm|n1|AAAA|dev_a", RwFingerprint.entscheidText("7", "confirm", "n1", "AAAA", "dev_a"))
     }
 }
