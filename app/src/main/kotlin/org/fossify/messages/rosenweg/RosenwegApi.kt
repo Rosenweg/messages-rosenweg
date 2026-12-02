@@ -39,12 +39,19 @@ class RosenwegApi(private val konto: RosenwegKonto) {
         return parseVerlaufSeite(anfrage("GET", "/api/history/${enc(chatId)}$q"))
     }
 
-    /**
-     * Server-Verlauf der DMs fuer dieses Geraet wieder lesbar machen (nach Neuanmeldung mit neuem
-     * Geraeteschluessel). Abgeholt wird danach wie ueblich per backfillHolen. 404 = beim Server aus.
-     */
-    fun verlaufWiederherstellen(deviceId: String) {
-        anfrage("POST", "/api/link/restore", buildJsonObject { put("deviceId", deviceId) }.toString())
+    /** Neues Geraet/neuer Schluessel: Verlauf bei den anderen Geraeten dieser Person anfragen (429 = zu oft). */
+    fun verlaufAnfragen(deviceId: String): RwAnfrageErgebnis =
+        parseAnfrageErgebnis(anfrage("POST", "/api/link/requests", buildJsonObject { put("deviceId", deviceId) }.toString()))
+
+    /** Offene Anfragen anderer Geraete (nur fuer ein vertrauenswuerdiges eigenes Geraet). */
+    fun offeneAnfragen(deviceId: String): List<RwVerlaufAnfrage> =
+        parseOffeneAnfragen(anfrage("GET", "/api/link/requests?deviceId=${enc(deviceId)}"))
+
+    fun anfrageEntscheiden(id: String, deviceId: String, bestaetigen: Boolean) {
+        anfrage("POST", "/api/link/requests/${enc(id)}/decision", buildJsonObject {
+            put("deviceId", deviceId)
+            put("decision", if (bestaetigen) "confirm" else "deny")
+        }.toString())
     }
 
     fun verzeichnis(): Map<String, RwPerson> = parseVerzeichnis(anfrage("GET", "/api/directory"))

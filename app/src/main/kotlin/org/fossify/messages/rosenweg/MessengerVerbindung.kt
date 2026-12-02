@@ -62,6 +62,12 @@ class MessengerVerbindung : Service() {
         private const val KANAL_ALT = "rosenweg_verbindung"
         private const val NOTIF_ID = 4303
         private const val AKTION_SENDEN = "ch.rosenweg4303.messages.SENDEN"
+        private const val AKTION_BESTAETIGEN = "ch.rosenweg4303.messages.VERLAUF_BESTAETIGEN"
+        private const val AKTION_ABLEHNEN = "ch.rosenweg4303.messages.VERLAUF_ABLEHNEN"
+        private const val EXTRA_ANFRAGE_ID = "anfrage_id"
+        private const val EXTRA_ANFRAGE_NOTIF = "anfrage_notif"
+        private const val KANAL_SICHERHEIT = "rw_sicherheit"
+        private const val NOTIF_WARTEN = 4304
         private const val VERZEICHNIS_ALTER_MS = 60 * 60 * 1000L
 
         @Volatile
@@ -222,6 +228,12 @@ class MessengerVerbindung : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         starteVordergrund()
         val senden = intent?.action == AKTION_SENDEN
+        val entscheid = intent?.action?.takeIf { it == AKTION_BESTAETIGEN || it == AKTION_ABLEHNEN }
+        val anfrageId = intent?.getStringExtra(EXTRA_ANFRAGE_ID)
+        val anfrageNotif = intent?.getIntExtra(EXTRA_ANFRAGE_NOTIF, 0) ?: 0
+        if (entscheid != null && anfrageId != null) {
+            arbeiter.execute { entscheideAnfrage(anfrageId, entscheid == AKTION_BESTAETIGEN, anfrageNotif) }
+        }
         arbeiter.execute {
             if (verbunden) {
                 if (senden) sendeAusstehendeJetzt()
@@ -527,6 +539,7 @@ class MessengerVerbindung : Service() {
         holeVerlauf()
         holeBackfill()
         schiebeBackfill()
+        pruefeOffeneAnfragen()
         speicher.fehlendeMedien().forEach { ladeMedien(it) }
         sendeAusstehendeJetzt()
     }
@@ -643,17 +656,9 @@ class MessengerVerbindung : Service() {
     private fun holeBackfill() {
         val k = konto ?: return
         val s = schluessel ?: return
-        // Neuer Geraeteschluessel (z.B. geteiltes Telefon nach Neuanmeldung): DMs, die lokal nur als
-        // Chiffrat da sind, vom Server-Verlauf neu verschluesseln lassen (404: beim Server nicht eingeschaltet).
-        if (speicher.hatUnlesbareDms()) {
-            try {
-                RosenwegApi(k).verlaufWiederherstellen(s.geraeteId)
-            } catch (e: RosenwegApi.HttpFehler) {
-                if (e.code != 404) Log.w(TAG, "Server-Verlauf nicht abrufbar (${e.code})", e)
-            } catch (e: Exception) {
-                Log.w(TAG, "Server-Verlauf nicht abrufbar", e)
-            }
-        }
+        // Neuer Geraeteschluessel (z.B. geteiltes Telefon nach Neuanmeldung): DMs, die lokal nur als Chiffrat da sind.
+        // Der Server liest keine DMs; ein anderes Geraet dieser Person muss den Verlauf bestaetigen und nachschieben.
+        if (speicher.hatUnlesbareDms()) verlaufAnfragen(k, s)
         try {
             speicher.speichereBackfill(RosenwegApi(k).backfillHolen(s.geraeteId))
         } catch (e: Exception) {
@@ -689,19 +694,123 @@ class MessengerVerbindung : Service() {
 
     private var inboxGeplant: ScheduledFuture<*>? = null
 
-    /** Sicherheitshinweis: der Server-Verlauf wurde fuer ein Geraet dieser Person wiederhergestellt. */
-    private fun zeigeVerlaufHinweis(geraet: String?) {
-        val nm = notificationManagerOderNull() ?: return
+    // ── Verlaufsanfragen (neues Geraet braucht Bestaetigung durch ein anderes Geraet) ──
+
+    private fun hinweisKanal(nm: NotificationManager) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            nm.createNotificationChannel(NotificationChannel("rw_sicherheit", "Sicherheitshinweise", NotificationManager.IMPORTANCE_DEFAULT))
+            nm.createNotificationChannel(NotificationChannel(KANAL_SICHERHEIT, "Sicherheitshinweise", NotificationManager.IMPORTANCE_HIGH))
         }
-        val n = NotificationCompat.Builder(this, "rw_sicherheit")
+    }
+
+    private fun zeigeHinweis(id: Int, titel: String, text: String, aktionen: List<Pair<String, PendingIntent>> = emptyList()) {
+        val nm = notificationManagerOderNull() ?: return
+        hinweisKanal(nm)
+        val b = NotificationCompat.Builder(this, KANAL_SICHERHEIT)
             .setSmallIcon(R.drawable.ic_verbindung)
-            .setContentTitle("Verlauf auf neuem Gerät wiederhergestellt")
-            .setContentText((geraet?.let { "$it. " } ?: "") + "Warst du das nicht, melde dich bei der Technik.")
+            .setContentTitle(titel)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
-            .build()
-        nm.notify("rw_verlauf_hinweis".hashCode(), n)
+        aktionen.forEach { (name, pi) -> b.addAction(0, name, pi) }
+        try {
+            nm.notify(id, b.build())
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Hinweis nicht anzeigbar", e)
+        }
+    }
+
+    private fun aktionIntent(aktion: String, anfrage: RwVerlaufAnfrage, requestCode: Int): PendingIntent =
+        PendingIntent.getService(
+            this, requestCode,
+            Intent(this, MessengerVerbindung::class.java).setAction(aktion)
+                .putExtra(EXTRA_ANFRAGE_ID, anfrage.id).putExtra(EXTRA_ANFRAGE_NOTIF, anfrage.id.hashCode()),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    /** Anderes Geraet dieser Person fragt nach Verlauf: Warnung (fester Text) zuerst, dann Geraet/Zeit/Fingerprint. */
+    private fun zeigeAnfrage(a: RwVerlaufAnfrage) {
+        val zeit = if (a.erstelltMs > 0) java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(a.erstelltMs)) else "?"
+        val text = "Nur bestätigen, wenn du dich gerade selbst auf einem neuen Gerät angemeldet hast.\n" +
+            "Gerät: ${a.label ?: "unbekannt"}\nZeit: $zeit\nSchlüssel: ${a.fingerprint}"
+        zeigeHinweis(
+            a.id.hashCode(), "Neues Gerät will deinen Verlauf sehen", text,
+            listOf(
+                "Bestätigen" to aktionIntent(AKTION_BESTAETIGEN, a, 1),
+                "Ablehnen" to aktionIntent(AKTION_ABLEHNEN, a, 2),
+            )
+        )
+    }
+
+    /** Knopf in der Benachrichtigung: entscheiden; nur nach Bestaetigen den eigenen Verlauf nachschieben. */
+    private fun entscheideAnfrage(id: String, bestaetigen: Boolean, notifId: Int) {
+        notificationManagerOderNull()?.cancel(notifId)
+        val k = konto ?: return
+        val s = schluessel ?: return
+        try {
+            RosenwegApi(k).anfrageEntscheiden(id, s.geraeteId, bestaetigen)
+            if (bestaetigen) schiebeBackfill(erzwingen = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Verlaufsanfrage nicht entschieden", e)
+            zeigeHinweis(notifId, "Verlaufsanfrage", "Die Anfrage ist nicht mehr offen oder nicht erreichbar.")
+        }
+    }
+
+    /** Offene Anfragen anderer Geraete holen (z. B. nach Verbindungsaufbau, falls das Inbox-Ereignis verpasst wurde). */
+    private fun pruefeOffeneAnfragen() {
+        val k = konto ?: return
+        val s = schluessel ?: return
+        try {
+            RosenwegApi(k).offeneAnfragen(s.geraeteId).forEach { zeigeAnfrage(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "offene Verlaufsanfragen nicht abrufbar", e)
+        }
+    }
+
+    /** Dieses (neue) Geraet: Verlauf anfragen und Stand anzeigen; ohne anderes Geraet klar sagen, was nicht geht. */
+    private fun verlaufAnfragen(k: RosenwegKonto, s: RwGeraeteSchluessel) {
+        val prefs = getSharedPreferences("rosenweg_verlauf_${k.userId}", MODE_PRIVATE)
+        try {
+            val e = RosenwegApi(k).verlaufAnfragen(s.geraeteId)
+            when (e.status) {
+                "open" -> {
+                    val fp = e.anfrage?.fingerprint ?: ""
+                    if (prefs.getString("anfrage_gezeigt", null) != e.anfrage?.id) {
+                        prefs.edit().putString("anfrage_gezeigt", e.anfrage?.id).apply()
+                        zeigeHinweis(NOTIF_WARTEN, "Verlauf", "Warte auf Bestätigung durch dein anderes Gerät …\nSchlüssel: $fp")
+                    }
+                }
+                "none" -> if (prefs.getString("anfrage_gezeigt", null) != "none") {
+                    prefs.edit().putString("anfrage_gezeigt", "none").apply()
+                    zeigeHinweis(
+                        NOTIF_WARTEN, "Verlauf nicht wiederherstellbar",
+                        "Auf keinem anderen Gerät von dir bist du angemeldet. Alte Einzelchats können nicht wiederhergestellt werden. Gruppen und Kanäle sind vollständig."
+                    )
+                }
+            }
+        } catch (e: RosenwegApi.HttpFehler) {
+            Log.w(TAG, "Verlaufsanfrage abgelehnt (${e.code})", e)
+        } catch (e: Exception) {
+            Log.w(TAG, "Verlaufsanfrage nicht gesendet", e)
+        }
+    }
+
+    /** Entscheid (auch von Ablauf) ueber eine Anfrage: alle Geraete erhalten einen Hinweis. */
+    private fun verlaufEntschieden(entscheid: String, a: RwVerlaufAnfrage) {
+        val meins = a.geraeteId == schluessel?.geraeteId
+        val geraet = "Gerät: ${a.label ?: "unbekannt"}"
+        notificationManagerOderNull()?.cancel(a.id.hashCode())   // offene Frage auf anderen Geraeten wegnehmen
+        when (entscheid) {
+            "confirmed" -> {
+                zeigeHinweis(NOTIF_WARTEN, "Verlauf bestätigt", if (meins) "Dein Verlauf wird übertragen." else "Verlauf für ein neues Gerät bestätigt. $geraet")
+                if (meins) {
+                    for (verzoegerung in longArrayOf(3_000, 30_000, 120_000)) {
+                        arbeiter.schedule({ holeBackfill() }, verzoegerung, TimeUnit.MILLISECONDS)
+                    }
+                }
+            }
+            "denied" -> zeigeHinweis(NOTIF_WARTEN, "Verlauf abgelehnt", if (meins) "Es wird nichts übertragen." else "Verlaufsanfrage abgelehnt. $geraet")
+            "expired" -> zeigeHinweis(NOTIF_WARTEN, "Verlaufsanfrage abgelaufen", if (meins) "Es wurde nichts übertragen. Beim nächsten Verbinden kannst du erneut anfragen." else "Verlaufsanfrage abgelaufen. $geraet")
+        }
     }
 
     private fun notificationManagerOderNull() = getSystemService(NotificationManager::class.java)
@@ -716,9 +825,9 @@ class MessengerVerbindung : Service() {
      * Geraete des Gegenuebers (zuletzt gesehen < 45 Tage) neu verschluesseln und unter
      * /api/link/backfill ablegen. Wasserzeichen je (Chat, Geraet); hoechstens stuendlich.
      */
-    private fun schiebeBackfill() {
+    private fun schiebeBackfill(erzwingen: Boolean = false) {
         val jetzt = System.currentTimeMillis()
-        if (jetzt - backfillGeschoben < 60 * 60_000) return
+        if (!erzwingen && jetzt - backfillGeschoben < 60 * 60_000) return
         backfillGeschoben = jetzt
         val k = konto ?: return
         val s = schluessel ?: return
@@ -726,7 +835,7 @@ class MessengerVerbindung : Service() {
         val grenze = jetzt - 45L * 24 * 60 * 60_000
         val prefs = getSharedPreferences("rosenweg_backfill_${k.userId}", MODE_PRIVATE)
         val eigene = try {
-            api.eigeneGeraete().filter { !it.deviceId.startsWith("hist-") && it.deviceId != s.geraeteId && (it.lastSeen == null || it.lastSeen >= grenze) }
+            api.eigeneGeraete().filter { it.deviceId != s.geraeteId && (it.lastSeen == null || it.lastSeen >= grenze) }
         } catch (e: Exception) {
             Log.w(TAG, "eigene Geraete nicht abrufbar", e)
             emptyList()
@@ -734,7 +843,7 @@ class MessengerVerbindung : Service() {
         for (chat in chatsNachId.values.filter { it.kind == "dm" }) {
             val partner = speicher.dmPartner(chat)
             val fremde = try {
-                partner?.let { geraeteVon(it) }?.filter { !it.deviceId.startsWith("hist-") && (it.lastSeen == null || it.lastSeen >= grenze) } ?: emptyList()
+                partner?.let { geraeteVon(it) }?.filter { (it.lastSeen == null || it.lastSeen >= grenze) } ?: emptyList()
             } catch (e: Exception) {
                 Log.w(TAG, "Geraete des Gegenuebers nicht abrufbar", e)
                 emptyList()
@@ -903,7 +1012,8 @@ class MessengerVerbindung : Service() {
                             notificationManagerOderNull()?.cancel(chat.threadId.hashCode())
                             refreshConversations()
                         }
-                        is RwInbox.VerlaufWiederhergestellt -> zeigeVerlaufHinweis(i.geraet)
+                        is RwInbox.VerlaufAnfrage -> zeigeAnfrage(i.anfrage)
+                        is RwInbox.VerlaufEntscheid -> arbeiter.execute { verlaufEntschieden(i.entscheid, i.anfrage) }
                         // neues/entferntes Gespraech: (entprellt) Token + Gespraeche neu, neu verbinden
                         RwInbox.Gespraeche -> {
                             inboxGeplant?.cancel(false)

@@ -203,8 +203,37 @@ class RosenwegVerlaufSeiteTest {
     }
 
     @Test
-    fun inboxHinweisVerlaufWiederhergestellt() {
-        val i = parseInbox("""{"type":"history-restored","label":"Rosenweg Messenger (Pixel)"}""")
-        assertEquals(RwInbox.VerlaufWiederhergestellt("Rosenweg Messenger (Pixel)"), i)
+    fun inboxVerlaufsanfrageUndEntscheid() {
+        val a = """{"type":"history-request","id":"7","deviceId":"dev_x","label":"Pi\u202Exel\n8","fingerprint":"AAAA BBBB CCCC DDDD","createdAt":"2026-12-02T10:00:00.000Z","status":"open"}"""
+        val i = parseInbox(a) as RwInbox.VerlaufAnfrage
+        assertEquals("7", i.anfrage.id)
+        assertEquals("dev_x", i.anfrage.geraeteId)
+        assertEquals("Pixel8", i.anfrage.label)
+        assertEquals("AAAA BBBB CCCC DDDD", i.anfrage.fingerprint)
+        assertTrue(i.anfrage.erstelltMs > 0)
+
+        val e = parseInbox("""{"type":"history-decided","decision":"denied","id":"7","deviceId":"dev_x","fingerprint":"AAAA BBBB CCCC DDDD"}""") as RwInbox.VerlaufEntscheid
+        assertEquals("denied", e.entscheid)
+        // unvollstaendig → wie "Gespraeche" (harmloses Neuverbinden), nie ein Absturz
+        assertEquals(RwInbox.Gespraeche, parseInbox("""{"type":"history-request"}"""))
+    }
+
+    @Test
+    fun anfrageErgebnis() {
+        assertEquals("none", parseAnfrageErgebnis("""{"status":"none","otherDevices":0}""").status)
+        val o = parseAnfrageErgebnis("""{"status":"open","request":{"id":"3","deviceId":"d","fingerprint":"F"}}""")
+        assertEquals("open", o.status)
+        assertEquals("3", o.anfrage?.id)
+        assertEquals("none", parseAnfrageErgebnis("kaputt").status)
+    }
+
+    @Test
+    fun geraetenameBereinigt() {
+        assertEquals("Pixel 8", RwText.sicher("Pixel 8"))
+        assertEquals("Pixel8", RwText.sicher("Pi\u202Exel\n8\u0000\u200F\u2066"))
+        assertEquals(40, RwText.sicher("a".repeat(100))!!.length)
+        assertEquals(40, RwText.sicher("\uD83D\uDE00".repeat(60))!!.codePointCount(0, RwText.sicher("\uD83D\uDE00".repeat(60))!!.length))
+        assertNull(RwText.sicher("\u202E\u202D"))
+        assertNull(RwText.sicher(null))
     }
 }

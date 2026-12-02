@@ -619,15 +619,74 @@ sealed class RwInbox {
     /** auf einem anderen Geraet gelesen → nur ungelesen zuruecksetzen */
     data class Gelesen(val convId: String, val lastReadMsgId: Long?) : RwInbox()
 
-    /** Server-Verlauf wurde fuer ein (neues) Geraet dieser Person wiederhergestellt → Hinweis zeigen */
-    data class VerlaufWiederhergestellt(val geraet: String?) : RwInbox()
+    /** Ein neues Geraet/ein neuer Schluessel dieser Person fragt nach Verlauf → bestaetigen oder ablehnen */
+    data class VerlaufAnfrage(val anfrage: RwVerlaufAnfrage) : RwInbox()
+
+    /** Entscheid ueber eine Verlaufsanfrage: confirmed | denied | expired */
+    data class VerlaufEntscheid(val entscheid: String, val anfrage: RwVerlaufAnfrage) : RwInbox()
 }
+
+/** Verlaufsanfrage eines Geraets; label ist bereits bereinigt (RwText.sicher), fingerprint vom Server. */
+data class RwVerlaufAnfrage(
+    val id: String,
+    val geraeteId: String,
+    val label: String?,
+    val fingerprint: String,
+    val erstelltMs: Long,
+    val status: String,
+)
+
+/** Ergebnis von POST /api/link/requests: status none | open | confirmed */
+data class RwAnfrageErgebnis(val status: String, val anfrage: RwVerlaufAnfrage?)
+
+/** Anzeigetext aus Fremdeingabe (z. B. Geraetename): Steuer-, Format- (Bidi) und Zeilentrenner-Zeichen raus, kuerzen. */
+object RwText {
+    fun sicher(text: String?, max: Int = 40): String? {
+        if (text == null) return null
+        val sb = StringBuilder()
+        var n = 0
+        var i = 0
+        while (i < text.length && n < max) {
+            val cp = text.codePointAt(i)
+            i += Character.charCount(cp)
+            val typ = Character.getType(cp)
+            if (typ == Character.CONTROL.toInt() || typ == Character.FORMAT.toInt() ||
+                typ == Character.LINE_SEPARATOR.toInt() || typ == Character.PARAGRAPH_SEPARATOR.toInt()
+            ) continue
+            sb.appendCodePoint(cp)
+            n++
+        }
+        return sb.toString().trim().ifEmpty { null }
+    }
+}
+
+fun parseVerlaufAnfrage(o: JsonObject): RwVerlaufAnfrage? {
+    val id = o.str("id") ?: return null
+    val geraet = o.str("deviceId") ?: return null
+    return RwVerlaufAnfrage(
+        id = id,
+        geraeteId = geraet,
+        label = RwText.sicher(o.str("label")),
+        fingerprint = RwText.sicher(o.str("fingerprint"), 24) ?: "",
+        erstelltMs = o.str("createdAt")?.let { try { Instant.parse(it).toEpochMilli() } catch (_: Exception) { null } } ?: 0L,
+        status = o.str("status") ?: "open",
+    )
+}
+
+fun parseAnfrageErgebnis(text: String): RwAnfrageErgebnis {
+    val o = parseJson(text) as? JsonObject ?: return RwAnfrageErgebnis("none", null)
+    return RwAnfrageErgebnis(o.str("status") ?: "none", (o["request"] as? JsonObject)?.let { parseVerlaufAnfrage(it) })
+}
+
+fun parseOffeneAnfragen(text: String): List<RwVerlaufAnfrage> =
+    ((parseJson(text) as? JsonObject)?.arr("requests") ?: emptyList()).mapNotNull { (it as? JsonObject)?.let(::parseVerlaufAnfrage) }
 
 fun parseInbox(payload: String): RwInbox {
     val o = parseJson(payload) as? JsonObject ?: return RwInbox.Gespraeche
     return when (o.str("type")) {
         "read" -> o.str("convId")?.let { RwInbox.Gelesen(it, o.lng("lastReadMsgId")) } ?: RwInbox.Gespraeche
-        "history-restored" -> RwInbox.VerlaufWiederhergestellt(o.str("label"))
+        "history-request" -> parseVerlaufAnfrage(o)?.let { RwInbox.VerlaufAnfrage(it) } ?: RwInbox.Gespraeche
+        "history-decided" -> parseVerlaufAnfrage(o)?.let { RwInbox.VerlaufEntscheid(o.str("decision") ?: "", it) } ?: RwInbox.Gespraeche
         else -> RwInbox.Gespraeche
     }
 }
