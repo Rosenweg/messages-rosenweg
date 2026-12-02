@@ -184,3 +184,21 @@ class RosenwegProtokollTest {
         assertEquals("https://x/y.png", leseJwt(jwt("""{"sub":"1","avatar_url":"https://x/y.png"}"""))!!.avatar)
     }
 }
+
+class RosenwegVerlaufSeiteTest {
+    @Test
+    fun seiteMitUndOhneAelteres() {
+        val mit = parseVerlaufSeite("""{"convId":"c","hasMore":true,"messages":[{"id":5,"sender_id":"1","body":"x","client_msg_id":"c5","created_at":1732440000000}]}""")
+        assertTrue(mit.hatAelteres)
+        assertEquals(1, mit.nachrichten.size)
+        assertEquals(5L, mit.nachrichten[0].serverId)
+
+        val ohne = parseVerlaufSeite("""{"convId":"c","hasMore":false,"messages":[]}""")
+        assertFalse(ohne.hatAelteres)
+        assertTrue(ohne.nachrichten.isEmpty())
+
+        // alter Server ohne hasMore (aufsteigende Antwort): nie "aelteres"
+        assertFalse(parseVerlaufSeite("""{"convId":"c","messages":[]}""").hatAelteres)
+        assertFalse(parseVerlaufSeite("kaputt").hatAelteres)
+    }
+}

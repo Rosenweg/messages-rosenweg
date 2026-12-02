@@ -33,6 +33,20 @@ class RosenwegApi(private val konto: RosenwegKonto) {
         return parseVerlauf(anfrage("GET", "/api/history/${enc(chatId)}$q"))
     }
 
+    /** Neueste Seite (before = null) bzw. die Seite direkt vor Server-ID `before`; aufsteigend sortiert. */
+    fun verlaufSeite(chatId: String, before: Long?, limit: Int = 100): RwVerlaufSeite {
+        val q = if (before != null && before > 0) "?before=$before&limit=$limit" else "?order=desc&limit=$limit"
+        return parseVerlaufSeite(anfrage("GET", "/api/history/${enc(chatId)}$q"))
+    }
+
+    /**
+     * Server-Verlauf der DMs fuer dieses Geraet wieder lesbar machen (nach Neuanmeldung mit neuem
+     * Geraeteschluessel). Abgeholt wird danach wie ueblich per backfillHolen. 404 = beim Server aus.
+     */
+    fun verlaufWiederherstellen(deviceId: String) {
+        anfrage("POST", "/api/link/restore", buildJsonObject { put("deviceId", deviceId) }.toString())
+    }
+
     fun verzeichnis(): Map<String, RwPerson> = parseVerzeichnis(anfrage("GET", "/api/directory"))
 
     fun mitglieder(chatId: String): List<String> = parseMitglieder(anfrage("GET", "/api/conversations/${enc(chatId)}/members"))

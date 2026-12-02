@@ -232,6 +232,14 @@ fun parseLiveNachricht(topic: String, payload: String, jetztMs: Long = System.cu
     )
 }
 
+/** Eine Verlaufsseite (neueste zuerst angefragt, aufsteigend geliefert) und ob noch aeltere existieren. */
+data class RwVerlaufSeite(val nachrichten: List<RwNachrichtDaten>, val hatAelteres: Boolean)
+
+fun parseVerlaufSeite(text: String): RwVerlaufSeite {
+    val hat = (parseJson(text) as? JsonObject)?.bool("hasMore") == true
+    return RwVerlaufSeite(parseVerlauf(text), hat)
+}
+
 fun parseVerlauf(text: String): List<RwNachrichtDaten> {
     val o = parseJson(text) as? JsonObject ?: return emptyList()
     return o.arr("messages")?.mapNotNull { e ->

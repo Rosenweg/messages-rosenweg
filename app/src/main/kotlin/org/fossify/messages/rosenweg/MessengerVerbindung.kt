@@ -531,35 +531,88 @@ class MessengerVerbindung : Service() {
         sendeAusstehendeJetzt()
     }
 
+    /**
+     * Verlauf vom Server (Quelle der Wahrheit) in den lokalen Zwischenspeicher holen:
+     *  1. Nachholen ab der zuletzt bekannten Server-ID (aufsteigend),
+     *  2. Erstimport bzw. Luecken nach unten: je Chat zuerst die NEUESTE Seite (damit sofort
+     *     etwas zu sehen ist), danach seitenweise aelteres bis nichts mehr da ist.
+     * "Vollstaendig" wird je Benutzer und Chat gemerkt (SharedPreferences; beim Abmelden geloescht).
+     * Frueher: lastServerId wurde von einer Live-Nachricht vor dem Nachholen hochgesetzt und alles
+     * Aeltere nie geladen; Erstimport holte nur die aeltesten 500 je Seite, hoechstens 20 Seiten.
+     */
     private fun holeVerlauf() {
         val k = konto ?: return
         val api = RosenwegApi(k)
+        val prefs = getSharedPreferences("rosenweg_verlauf_${k.userId}", MODE_PRIVATE)
         var geaendert = false
+
+        fun aufnehmen(chat: RwChat, liste: List<RwNachrichtDaten>, gelesen: Boolean) {
+            for (d in liste) {
+                val dk = klartext(chat, d)
+                val e = speicher.nimmAuf(chat, dk, ausVerlauf = true, gelesen = gelesen)
+                geaendert = true
+                // Notfall auch ueber den Verlauf (z.B. neue DM): frisch, fremd, noch nicht quittiert
+                if (e.neu && e.nachricht.senderId != speicher.eigeneId &&
+                    System.currentTimeMillis() - d.ts < 10 * 60_000 &&
+                    (RosenwegNotfall.istNotfall(chat.id, d.priority) || (chat.id == "notfall" && (d.clear || RosenwegNotfall.istEntwarnung(d.body)))) &&
+                    e.nachricht.rcptSoll < RwQuittung.GELESEN
+                ) {
+                    RosenwegNotfall.pruefe(this, chat, dk.copy(body = e.nachricht.body ?: dk.body), speicher.titel(chat), e.absenderName)
+                }
+            }
+        }
+
+        // 1. Nachholen (aufsteigend ab bekannter Server-ID)
         for (chat0 in chatsNachId.values) {
             var chat = speicher.chat(chat0.id) ?: continue
-            val erstimport = chat.lastServerId == 0L
+            if (chat.lastServerId == 0L) continue   // Erstimport laeuft unten (neueste zuerst)
             try {
                 var seiten = 0
                 while (seiten++ < 20) {
                     val liste = api.verlauf(chat.id, chat.lastServerId)
-                    for (d in liste) {
-                        val dk = klartext(chat, d)
-                        val e = speicher.nimmAuf(chat, dk, ausVerlauf = true, gelesen = erstimport)
-                        geaendert = true
-                        // Notfall auch ueber den Verlauf (z.B. neue DM): frisch, fremd, noch nicht quittiert
-                        if (e.neu && e.nachricht.senderId != speicher.eigeneId &&
-                            System.currentTimeMillis() - d.ts < 10 * 60_000 &&
-                            (RosenwegNotfall.istNotfall(chat.id, d.priority) || (chat.id == "notfall" && (d.clear || RosenwegNotfall.istEntwarnung(d.body)))) &&
-                            e.nachricht.rcptSoll < RwQuittung.GELESEN
-                        ) {
-                            RosenwegNotfall.pruefe(this, chat, dk.copy(body = e.nachricht.body ?: dk.body), speicher.titel(chat), e.absenderName)
-                        }
-                    }
+                    aufnehmen(chat, liste, gelesen = false)
                     chat = speicher.chat(chat.id) ?: break
                     if (liste.size < 500) break
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Verlauf ${chat.id}", e)
+            }
+        }
+
+        // 2a. je unvollstaendigem Chat die neueste (bzw. naechst aeltere) Seite, damit alle Chats sofort Inhalt haben
+        val offen = ArrayList<String>()
+        for (chat0 in chatsNachId.values) {
+            val chat = speicher.chat(chat0.id) ?: continue
+            if (prefs.getBoolean("komplett_${chat.id}", false)) continue
+            try {
+                val seite = api.verlaufSeite(chat.id, speicher.aeltesteServerId(chat.id), VERLAUF_SEITE)
+                aufnehmen(chat, seite.nachrichten, gelesen = true)
+                if (seite.hatAelteres) offen.add(chat.id) else prefs.edit().putBoolean("komplett_${chat.id}", true).apply()
+            } catch (e: Exception) {
+                Log.w(TAG, "Verlauf ${chat.id} (neueste Seite)", e)
+            }
+        }
+        if (geaendert) {
+            refreshMessages()
+            refreshConversations()
+            geaendert = false
+        }
+
+        // 2b. Rest nach unten, seitenweise (aeltere Nachrichten erscheinen beim Hochscrollen, sobald geladen)
+        for (id in offen) {
+            val chat = speicher.chat(id) ?: continue
+            try {
+                var seiten = 0
+                while (seiten++ < VERLAUF_MAX_SEITEN) {
+                    val seite = api.verlaufSeite(chat.id, speicher.aeltesteServerId(chat.id), 500)
+                    aufnehmen(chat, seite.nachrichten, gelesen = true)
+                    if (!seite.hatAelteres || seite.nachrichten.isEmpty()) {
+                        prefs.edit().putBoolean("komplett_${chat.id}", true).apply()
+                        break
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Verlauf ${chat.id} (aeltere Seiten)", e)
             }
         }
         if (geaendert) {
@@ -590,6 +643,17 @@ class MessengerVerbindung : Service() {
     private fun holeBackfill() {
         val k = konto ?: return
         val s = schluessel ?: return
+        // Neuer Geraeteschluessel (z.B. geteiltes Telefon nach Neuanmeldung): DMs, die lokal nur als
+        // Chiffrat da sind, vom Server-Verlauf neu verschluesseln lassen (404: beim Server nicht eingeschaltet).
+        if (speicher.hatUnlesbareDms()) {
+            try {
+                RosenwegApi(k).verlaufWiederherstellen(s.geraeteId)
+            } catch (e: RosenwegApi.HttpFehler) {
+                if (e.code != 404) Log.w(TAG, "Server-Verlauf nicht abrufbar (${e.code})", e)
+            } catch (e: Exception) {
+                Log.w(TAG, "Server-Verlauf nicht abrufbar", e)
+            }
+        }
         try {
             speicher.speichereBackfill(RosenwegApi(k).backfillHolen(s.geraeteId))
         } catch (e: Exception) {
@@ -627,6 +691,9 @@ class MessengerVerbindung : Service() {
 
     private fun notificationManagerOderNull() = getSystemService(NotificationManager::class.java)
 
+    private val VERLAUF_SEITE = 100
+    private val VERLAUF_MAX_SEITEN = 200
+
     private var backfillGeschoben = 0L
 
     /**
@@ -644,7 +711,7 @@ class MessengerVerbindung : Service() {
         val grenze = jetzt - 45L * 24 * 60 * 60_000
         val prefs = getSharedPreferences("rosenweg_backfill_${k.userId}", MODE_PRIVATE)
         val eigene = try {
-            api.eigeneGeraete().filter { it.deviceId != s.geraeteId && (it.lastSeen == null || it.lastSeen >= grenze) }
+            api.eigeneGeraete().filter { !it.deviceId.startsWith("hist-") && it.deviceId != s.geraeteId && (it.lastSeen == null || it.lastSeen >= grenze) }
         } catch (e: Exception) {
             Log.w(TAG, "eigene Geraete nicht abrufbar", e)
             emptyList()
@@ -652,7 +719,7 @@ class MessengerVerbindung : Service() {
         for (chat in chatsNachId.values.filter { it.kind == "dm" }) {
             val partner = speicher.dmPartner(chat)
             val fremde = try {
-                partner?.let { geraeteVon(it) }?.filter { it.lastSeen == null || it.lastSeen >= grenze } ?: emptyList()
+                partner?.let { geraeteVon(it) }?.filter { !it.deviceId.startsWith("hist-") && (it.lastSeen == null || it.lastSeen >= grenze) } ?: emptyList()
             } catch (e: Exception) {
                 Log.w(TAG, "Geraete des Gegenuebers nicht abrufbar", e)
                 emptyList()
@@ -663,7 +730,8 @@ class MessengerVerbindung : Service() {
             val lesbar = speicher.lesbareDms(chat.id)
             val maxId = lesbar.maxOfOrNull { it.serverId ?: 0L } ?: continue
             for (ziel in ziele) {
-                val wmKey = "${chat.id}|${ziel.deviceId}"
+                // Schluessel gehoert dazu: gleiche Geraete-ID mit NEUEM Schluessel (geteiltes Telefon) braucht den Verlauf erneut
+                val wmKey = "${chat.id}|${ziel.deviceId}|${ziel.pubkey.takeLast(16)}"
                 val wm = prefs.getLong(wmKey, 0L)
                 if (wm >= maxId) continue
                 val offen = lesbar.filter { (it.serverId ?: 0L) > wm }
