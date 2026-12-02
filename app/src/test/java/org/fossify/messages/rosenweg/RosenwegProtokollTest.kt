@@ -201,4 +201,10 @@ class RosenwegVerlaufSeiteTest {
         assertFalse(parseVerlaufSeite("""{"convId":"c","messages":[]}""").hatAelteres)
         assertFalse(parseVerlaufSeite("kaputt").hatAelteres)
     }
+
+    @Test
+    fun inboxHinweisVerlaufWiederhergestellt() {
+        val i = parseInbox("""{"type":"history-restored","label":"Rosenweg Messenger (Pixel)"}""")
+        assertEquals(RwInbox.VerlaufWiederhergestellt("Rosenweg Messenger (Pixel)"), i)
+    }
 }

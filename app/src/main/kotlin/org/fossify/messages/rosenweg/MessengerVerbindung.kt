@@ -689,6 +689,21 @@ class MessengerVerbindung : Service() {
 
     private var inboxGeplant: ScheduledFuture<*>? = null
 
+    /** Sicherheitshinweis: der Server-Verlauf wurde fuer ein Geraet dieser Person wiederhergestellt. */
+    private fun zeigeVerlaufHinweis(geraet: String?) {
+        val nm = notificationManagerOderNull() ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(NotificationChannel("rw_sicherheit", "Sicherheitshinweise", NotificationManager.IMPORTANCE_DEFAULT))
+        }
+        val n = NotificationCompat.Builder(this, "rw_sicherheit")
+            .setSmallIcon(R.drawable.ic_verbindung)
+            .setContentTitle("Verlauf auf neuem Gerät wiederhergestellt")
+            .setContentText((geraet?.let { "$it. " } ?: "") + "Warst du das nicht, melde dich bei der Technik.")
+            .setAutoCancel(true)
+            .build()
+        nm.notify("rw_verlauf_hinweis".hashCode(), n)
+    }
+
     private fun notificationManagerOderNull() = getSystemService(NotificationManager::class.java)
 
     private val VERLAUF_SEITE = 100
@@ -888,6 +903,7 @@ class MessengerVerbindung : Service() {
                             notificationManagerOderNull()?.cancel(chat.threadId.hashCode())
                             refreshConversations()
                         }
+                        is RwInbox.VerlaufWiederhergestellt -> zeigeVerlaufHinweis(i.geraet)
                         // neues/entferntes Gespraech: (entprellt) Token + Gespraeche neu, neu verbinden
                         RwInbox.Gespraeche -> {
                             inboxGeplant?.cancel(false)

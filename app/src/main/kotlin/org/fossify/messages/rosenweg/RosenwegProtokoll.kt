@@ -618,12 +618,16 @@ sealed class RwInbox {
 
     /** auf einem anderen Geraet gelesen → nur ungelesen zuruecksetzen */
     data class Gelesen(val convId: String, val lastReadMsgId: Long?) : RwInbox()
+
+    /** Server-Verlauf wurde fuer ein (neues) Geraet dieser Person wiederhergestellt → Hinweis zeigen */
+    data class VerlaufWiederhergestellt(val geraet: String?) : RwInbox()
 }
 
 fun parseInbox(payload: String): RwInbox {
     val o = parseJson(payload) as? JsonObject ?: return RwInbox.Gespraeche
     return when (o.str("type")) {
         "read" -> o.str("convId")?.let { RwInbox.Gelesen(it, o.lng("lastReadMsgId")) } ?: RwInbox.Gespraeche
+        "history-restored" -> RwInbox.VerlaufWiederhergestellt(o.str("label"))
         else -> RwInbox.Gespraeche
     }
 }
