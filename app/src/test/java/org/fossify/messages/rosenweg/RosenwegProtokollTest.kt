@@ -188,7 +188,10 @@ class RosenwegProtokollTest {
 class RosenwegVerlaufSeiteTest {
     @Test
     fun seiteMitUndOhneAelteres() {
-        val mit = parseVerlaufSeite("""{"convId":"c","hasMore":true,"messages":[{"id":5,"sender_id":"1","body":"x","client_msg_id":"c5","created_at":1732440000000}]}""")
+        val mit = parseVerlaufSeite(
+            """{"convId":"c","hasMore":true,"messages":[""" +
+                """{"id":5,"sender_id":"1","body":"x","client_msg_id":"c5","created_at":1732440000000}]}"""
+        )
         assertTrue(mit.hatAelteres)
         assertEquals(1, mit.nachrichten.size)
         assertEquals(5L, mit.nachrichten[0].serverId)
@@ -204,7 +207,8 @@ class RosenwegVerlaufSeiteTest {
 
     @Test
     fun inboxVerlaufsanfrageUndEntscheid() {
-        val a = """{"type":"history-request","id":"7","deviceId":"dev_x","label":"Pi\u202Exel\n8","pubkey":"BAUG","createdAt":"2026-12-02T10:00:00.000Z","status":"open"}"""
+        val a = """{"type":"history-request","id":"7","deviceId":"dev_x","label":"Pi\u202Exel\n8","pubkey":"BAUG",""" +
+            """"createdAt":"2026-12-02T10:00:00.000Z","status":"open"}"""
         val i = parseInbox(a) as RwInbox.VerlaufAnfrage
         assertEquals("7", i.anfrage.id)
         assertEquals("dev_x", i.anfrage.geraeteId)
@@ -212,7 +216,9 @@ class RosenwegVerlaufSeiteTest {
         assertEquals("BAUG", i.anfrage.pubkey)
         assertTrue(i.anfrage.erstelltMs > 0)
 
-        val e = parseInbox("""{"type":"history-decided","decision":"denied","id":"7","deviceId":"dev_x","pubkey":"BAUG"}""") as RwInbox.VerlaufEntscheid
+        val e = parseInbox(
+            """{"type":"history-decided","decision":"denied","id":"7","deviceId":"dev_x","pubkey":"BAUG"}"""
+        ) as RwInbox.VerlaufEntscheid
         assertEquals("denied", e.entscheid)
         // unvollstaendig → wie "Gespraeche" (harmloses Neuverbinden), nie ein Absturz
         assertEquals(RwInbox.Gespraeche, parseInbox("""{"type":"history-request"}"""))
@@ -232,7 +238,8 @@ class RosenwegVerlaufSeiteTest {
         assertEquals("Pixel 8", RwText.sicher("Pixel 8"))
         assertEquals("Pixel8", RwText.sicher("Pi\u202Exel\n8\u0000\u200F\u2066"))
         assertEquals(40, RwText.sicher("a".repeat(100))!!.length)
-        assertEquals(40, RwText.sicher("\uD83D\uDE00".repeat(60))!!.codePointCount(0, RwText.sicher("\uD83D\uDE00".repeat(60))!!.length))
+        val emojis = RwText.sicher("\uD83D\uDE00".repeat(60))!!
+        assertEquals(40, emojis.codePointCount(0, emojis.length))
         assertNull(RwText.sicher("\u202E\u202D"))
         assertNull(RwText.sicher(null))
     }
@@ -243,6 +250,20 @@ class RosenwegVerlaufSeiteTest {
         val fp = RwFingerprint.kurz(pub)
         assertTrue(fp, Regex("^[0-9A-F]{4}( [0-9A-F]{4}){3}$").matches(fp))
         assertEquals(fp, RwFingerprint.kurz(pub))
-        assertEquals("rw-history-decision-v1|7|confirm|n1|AAAA|dev_a", RwFingerprint.entscheidText("7", "confirm", "n1", "AAAA", "dev_a"))
+        assertEquals(
+            "rw-history-decision-v1|7|confirm|n1|AAAA|dev_a",
+            RwFingerprint.entscheidText("7", "confirm", "n1", "AAAA", "dev_a")
+        )
+    }
+
+    @Test
+    fun sigBindBeweisIstStabilUndGebunden() {
+        val shared = ByteArray(32) { it.toByte() }
+        val a = RwSigBind.beweis(shared, "n1", "dev_a", "SIG")
+        assertEquals(a, RwSigBind.beweis(shared, "n1", "dev_a", "SIG"))
+        assertTrue(a != RwSigBind.beweis(shared, "n2", "dev_a", "SIG"))
+        assertTrue(a != RwSigBind.beweis(shared, "n1", "dev_b", "SIG"))
+        assertTrue(a != RwSigBind.beweis(shared, "n1", "dev_a", "ANDERS"))
+        assertTrue(a != RwSigBind.beweis(ByteArray(32) { 7 }, "n1", "dev_a", "SIG"))
     }
 }

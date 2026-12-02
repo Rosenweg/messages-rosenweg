@@ -41,7 +41,9 @@ class RosenwegApi(private val konto: RosenwegKonto) {
 
     /** Neues Geraet/neuer Schluessel: Verlauf bei den anderen Geraeten dieser Person anfragen (429 = zu oft). */
     fun verlaufAnfragen(deviceId: String): RwAnfrageErgebnis =
-        parseAnfrageErgebnis(anfrage("POST", "/api/link/requests", buildJsonObject { put("deviceId", deviceId) }.toString()))
+        parseAnfrageErgebnis(
+            anfrage("POST", "/api/link/requests", buildJsonObject { put("deviceId", deviceId) }.toString())
+        )
 
     /** Offene Anfragen anderer Geraete (nur fuer ein vertrauenswuerdiges eigenes Geraet). */
     fun offeneAnfragen(deviceId: String): List<RwVerlaufAnfrage> =
@@ -49,7 +51,9 @@ class RosenwegApi(private val konto: RosenwegKonto) {
 
     /** Einmal-Nonce fuer eine Entscheidung (Besitzbeweis des bestaetigenden Geraets). */
     fun anfrageChallenge(id: String, deviceId: String): String {
-        val o = parseJson(anfrage("POST", "/api/link/requests/${enc(id)}/challenge", buildJsonObject { put("deviceId", deviceId) }.toString())) as? JsonObject
+        val body = buildJsonObject { put("deviceId", deviceId) }.toString()
+        val antwort = anfrage("POST", "/api/link/requests/${enc(id)}/challenge", body)
+        val o = parseJson(antwort) as? JsonObject
         return o?.str("nonce") ?: throw IOException("nonce: fehlt")
     }
 
@@ -69,14 +73,32 @@ class RosenwegApi(private val konto: RosenwegKonto) {
     fun mitglieder(chatId: String): List<String> = parseMitglieder(anfrage("GET", "/api/conversations/${enc(chatId)}/members"))
 
     /** Geraet + oeffentlichen Schluessel registrieren (idempotent, setzt last_seen). */
-    fun registriereGeraet(deviceId: String, label: String, pubkey: String, sigPubkey: String) {
-        anfrage("POST", "/api/devices", buildJsonObject {
+    fun registriereGeraet(
+        deviceId: String,
+        label: String,
+        pubkey: String,
+        sigPubkey: String,
+        bind: Pair<String, String>? = null
+    ): Boolean {
+        val antwort = anfrage("POST", "/api/devices", buildJsonObject {
             put("deviceId", deviceId)
             put("label", label)
             put("pubkey", pubkey)
             put("sigPubkey", sigPubkey)
             put("alg", RwKrypto.ALG)
+            bind?.let { (nonce, mac) -> put("bind", buildJsonObject { put("nonce", nonce); put("mac", mac) }) }
         }.toString())
+        // true: der Server verlangt den Besitzbeweis des E2E-Schluessels, bevor er den Signaturschluessel uebernimmt
+        return (parseJson(antwort) as? JsonObject)?.str("sigBind") == "required"
+    }
+
+    /** Challenge fuer den Besitzbeweis: (nonce, ephemerer oeffentlicher Schluessel roh Base64) */
+    fun sigBindChallenge(deviceId: String): Pair<String, String> {
+        val body = buildJsonObject { put("deviceId", deviceId) }.toString()
+        val o = parseJson(anfrage("POST", "/api/devices/sig-bind/challenge", body)) as? JsonObject
+        val nonce = o?.str("nonce") ?: throw IOException("nonce: fehlt")
+        val eph = o.str("ephPub") ?: throw IOException("ephPub: fehlt")
+        return nonce to eph
     }
 
     fun schluessel(userId: String): List<RwGeraet> = parseSchluessel(anfrage("GET", "/api/keys/${enc(userId)}"))
@@ -89,10 +111,10 @@ class RosenwegApi(private val konto: RosenwegKonto) {
 
     /** entriesJson = JSON-Liste [{convId, origMsgId, senderId, createdAt, ciphertext}] */
     fun backfillSenden(zielGeraet: String, zielSchluessel: String, entriesJson: String) {
-        anfrage(
-            "POST", "/api/link/backfill",
-            """{"targetDeviceId":${kotlinx.serialization.json.JsonPrimitive(zielGeraet)},"targetPubkey":${kotlinx.serialization.json.JsonPrimitive(zielSchluessel)},"entries":$entriesJson}"""
-        )
+        val geraet = kotlinx.serialization.json.JsonPrimitive(zielGeraet)
+        val schluessel = kotlinx.serialization.json.JsonPrimitive(zielSchluessel)
+        val body = """{"targetDeviceId":$geraet,"targetPubkey":$schluessel,"entries":$entriesJson}"""
+        anfrage("POST", "/api/link/backfill", body)
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
