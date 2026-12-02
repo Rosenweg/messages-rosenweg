@@ -33,18 +33,72 @@ class RosenwegApi(private val konto: RosenwegKonto) {
         return parseVerlauf(anfrage("GET", "/api/history/${enc(chatId)}$q"))
     }
 
+    /** Neueste Seite (before = null) bzw. die Seite direkt vor Server-ID `before`; aufsteigend sortiert. */
+    fun verlaufSeite(chatId: String, before: Long?, limit: Int = 100): RwVerlaufSeite {
+        val q = if (before != null && before > 0) "?before=$before&limit=$limit" else "?order=desc&limit=$limit"
+        return parseVerlaufSeite(anfrage("GET", "/api/history/${enc(chatId)}$q"))
+    }
+
+    /** Neues Geraet/neuer Schluessel: Verlauf bei den anderen Geraeten dieser Person anfragen (429 = zu oft). */
+    fun verlaufAnfragen(deviceId: String): RwAnfrageErgebnis =
+        parseAnfrageErgebnis(
+            anfrage("POST", "/api/link/requests", buildJsonObject { put("deviceId", deviceId) }.toString())
+        )
+
+    /** Offene Anfragen anderer Geraete (nur fuer ein vertrauenswuerdiges eigenes Geraet). */
+    fun offeneAnfragen(deviceId: String): List<RwVerlaufAnfrage> =
+        parseOffeneAnfragen(anfrage("GET", "/api/link/requests?deviceId=${enc(deviceId)}"))
+
+    /** Einmal-Nonce fuer eine Entscheidung (Besitzbeweis des bestaetigenden Geraets). */
+    fun anfrageChallenge(id: String, deviceId: String): String {
+        val body = buildJsonObject { put("deviceId", deviceId) }.toString()
+        val antwort = anfrage("POST", "/api/link/requests/${enc(id)}/challenge", body)
+        val o = parseJson(antwort) as? JsonObject
+        return o?.str("nonce") ?: throw IOException("nonce: fehlt")
+    }
+
+    /** signatur = ECDSA (DER, Base64) ueber RwFingerprint.entscheidText(...) */
+    fun anfrageEntscheiden(id: String, deviceId: String, bestaetigen: Boolean, nonce: String, signatur: String) {
+        anfrage("POST", "/api/link/requests/${enc(id)}/decision", buildJsonObject {
+            put("deviceId", deviceId)
+            put("decision", if (bestaetigen) "confirm" else "deny")
+            put("nonce", nonce)
+            put("signature", signatur)
+            put("sigFormat", "der")
+        }.toString())
+    }
+
     fun verzeichnis(): Map<String, RwPerson> = parseVerzeichnis(anfrage("GET", "/api/directory"))
 
     fun mitglieder(chatId: String): List<String> = parseMitglieder(anfrage("GET", "/api/conversations/${enc(chatId)}/members"))
 
     /** Geraet + oeffentlichen Schluessel registrieren (idempotent, setzt last_seen). */
-    fun registriereGeraet(deviceId: String, label: String, pubkey: String) {
-        anfrage("POST", "/api/devices", buildJsonObject {
+    fun registriereGeraet(
+        deviceId: String,
+        label: String,
+        pubkey: String,
+        sigPubkey: String,
+        bind: Pair<String, String>? = null
+    ): Boolean {
+        val antwort = anfrage("POST", "/api/devices", buildJsonObject {
             put("deviceId", deviceId)
             put("label", label)
             put("pubkey", pubkey)
+            put("sigPubkey", sigPubkey)
             put("alg", RwKrypto.ALG)
+            bind?.let { (nonce, mac) -> put("bind", buildJsonObject { put("nonce", nonce); put("mac", mac) }) }
         }.toString())
+        // true: der Server verlangt den Besitzbeweis des E2E-Schluessels, bevor er den Signaturschluessel uebernimmt
+        return (parseJson(antwort) as? JsonObject)?.str("sigBind") == "required"
+    }
+
+    /** Challenge fuer den Besitzbeweis: (nonce, ephemerer oeffentlicher Schluessel roh Base64) */
+    fun sigBindChallenge(deviceId: String): Pair<String, String> {
+        val body = buildJsonObject { put("deviceId", deviceId) }.toString()
+        val o = parseJson(anfrage("POST", "/api/devices/sig-bind/challenge", body)) as? JsonObject
+        val nonce = o?.str("nonce") ?: throw IOException("nonce: fehlt")
+        val eph = o.str("ephPub") ?: throw IOException("ephPub: fehlt")
+        return nonce to eph
     }
 
     fun schluessel(userId: String): List<RwGeraet> = parseSchluessel(anfrage("GET", "/api/keys/${enc(userId)}"))
@@ -56,8 +110,11 @@ class RosenwegApi(private val konto: RosenwegKonto) {
         parseBackfill(anfrage("GET", "/api/link/backfill?deviceId=${enc(deviceId)}"))
 
     /** entriesJson = JSON-Liste [{convId, origMsgId, senderId, createdAt, ciphertext}] */
-    fun backfillSenden(zielGeraet: String, entriesJson: String) {
-        anfrage("POST", "/api/link/backfill", """{"targetDeviceId":${kotlinx.serialization.json.JsonPrimitive(zielGeraet)},"entries":$entriesJson}""")
+    fun backfillSenden(zielGeraet: String, zielSchluessel: String, entriesJson: String) {
+        val geraet = kotlinx.serialization.json.JsonPrimitive(zielGeraet)
+        val schluessel = kotlinx.serialization.json.JsonPrimitive(zielSchluessel)
+        val body = """{"targetDeviceId":$geraet,"targetPubkey":$schluessel,"entries":$entriesJson}"""
+        anfrage("POST", "/api/link/backfill", body)
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")

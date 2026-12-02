@@ -62,6 +62,19 @@ class MessengerVerbindung : Service() {
         private const val KANAL_ALT = "rosenweg_verbindung"
         private const val NOTIF_ID = 4303
         private const val AKTION_SENDEN = "ch.rosenweg4303.messages.SENDEN"
+        private const val AKTION_BESTAETIGEN = "ch.rosenweg4303.messages.VERLAUF_BESTAETIGEN"
+        private const val AKTION_ABLEHNEN = "ch.rosenweg4303.messages.VERLAUF_ABLEHNEN"
+        private const val EXTRA_ANFRAGE_ID = "anfrage_id"
+        private const val KANAL_SICHERHEIT = "rw_sicherheit"
+        private const val NOTIF_WARTEN = 4304
+        private const val VERLAUF_SEITE = 100
+        private const val VERLAUF_MAX_SEITEN = 200
+        private const val BACKFILL_INTERVALL_MS = 60 * 60_000L
+        private const val BACKFILL_AKTIV_MS = 45L * 24 * 60 * 60_000
+        private const val BACKFILL_PAKET = 200
+        private const val WM_SCHLUESSEL_ZEICHEN = 16
+        private const val LOG_ID_ZEICHEN = 12
+        private val BACKFILL_VERZOEGERUNGEN_MS = longArrayOf(3_000, 30_000, 120_000)
         private const val VERZEICHNIS_ALTER_MS = 60 * 60 * 1000L
 
         @Volatile
@@ -219,9 +232,38 @@ class MessengerVerbindung : Service() {
         beobachteNetz()
     }
 
+    /**
+     * Geraet registrieren. Verlangt der Server fuer ein bestehendes Geraet den Besitzbeweis des E2E-Schluessels
+     * (Signaturschluessel nachtraeglich hinterlegen), wird er per ECDH mit der Server-Challenge erbracht.
+     */
+    private fun registriereGeraetMitBeweis(api: RosenwegApi, s: RwGeraeteSchluessel) {
+        val label = "Rosenweg Messenger (${Build.MODEL})"
+        val sigPub = RwGeraeteSignatur.oeffentlichRoh(s.geraeteId)
+        if (!api.registriereGeraet(s.geraeteId, label, s.oeffentlichRoh, sigPub)) return
+        val (nonce, ephPub) = api.sigBindChallenge(s.geraeteId)
+        val shared = s.vereinbare(RwKrypto.oeffentlich(RwKrypto.unb64(ephPub)))
+        val mac = RwSigBind.beweis(shared, nonce, s.geraeteId, sigPub)
+        api.registriereGeraet(s.geraeteId, label, s.oeffentlichRoh, sigPub, nonce to mac)
+    }
+
+    /**
+     * (Anfrage-ID, bestaetigen) aus dem Intent einer Verlaufs-Benachrichtigung; nur wenn Data-URI
+     * (rosenweg://verlauf/<id>/confirm|deny), Extra und Aktion zusammenpassen.
+     */
+    private fun verlaufEntscheid(intent: Intent?): Pair<String, Boolean>? {
+        val aktion = intent?.action ?: return null
+        val bestaetigen = aktion == AKTION_BESTAETIGEN
+        if (!bestaetigen && aktion != AKTION_ABLEHNEN) return null
+        val pfad = intent.data?.takeIf { it.scheme == "rosenweg" && it.host == "verlauf" }?.pathSegments ?: return null
+        val id = intent.getStringExtra(EXTRA_ANFRAGE_ID) ?: return null
+        val passt = pfad.size == 2 && pfad[0] == id && pfad[1] == (if (bestaetigen) "confirm" else "deny")
+        return if (passt) id to bestaetigen else null
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         starteVordergrund()
         val senden = intent?.action == AKTION_SENDEN
+        verlaufEntscheid(intent)?.let { (id, bestaetigen) -> arbeiter.execute { entscheideAnfrage(id, bestaetigen) } }
         arbeiter.execute {
             if (verbunden) {
                 if (senden) sendeAusstehendeJetzt()
@@ -363,7 +405,7 @@ class MessengerVerbindung : Service() {
             schluessel = s
             val deviceId = s.geraeteId
             try {
-                api.registriereGeraet(deviceId, "Rosenweg Messenger (${Build.MODEL})", s.oeffentlichRoh)
+                registriereGeraetMitBeweis(api, s)
             } catch (e: RosenwegApi.HttpFehler) {
                 if (RwZurueckhalten.istAbgelehnt(e.code)) throw e   // nicht noch /api/token hinterher
                 Log.w(TAG, "Geraet nicht registriert", e)
@@ -527,39 +569,97 @@ class MessengerVerbindung : Service() {
         holeVerlauf()
         holeBackfill()
         schiebeBackfill()
+        pruefeOffeneAnfragen()
         speicher.fehlendeMedien().forEach { ladeMedien(it) }
         sendeAusstehendeJetzt()
     }
 
+    /**
+     * Verlauf vom Server (Quelle der Wahrheit) in den lokalen Zwischenspeicher holen:
+     *  1. Nachholen ab der zuletzt bekannten Server-ID (aufsteigend),
+     *  2. Erstimport bzw. Luecken nach unten: je Chat zuerst die NEUESTE Seite (damit sofort
+     *     etwas zu sehen ist), danach seitenweise aelteres bis nichts mehr da ist.
+     * "Vollstaendig" wird je Benutzer und Chat gemerkt (SharedPreferences; beim Abmelden geloescht).
+     * Frueher: lastServerId wurde von einer Live-Nachricht vor dem Nachholen hochgesetzt und alles
+     * Aeltere nie geladen; Erstimport holte nur die aeltesten 500 je Seite, hoechstens 20 Seiten.
+     */
     private fun holeVerlauf() {
         val k = konto ?: return
         val api = RosenwegApi(k)
+        val prefs = getSharedPreferences("rosenweg_verlauf_${k.userId}", MODE_PRIVATE)
         var geaendert = false
+
+        fun aufnehmen(chat: RwChat, liste: List<RwNachrichtDaten>, gelesen: Boolean) {
+            for (d in liste) {
+                val dk = klartext(chat, d)
+                val e = speicher.nimmAuf(chat, dk, ausVerlauf = true, gelesen = gelesen)
+                geaendert = true
+                // Notfall auch ueber den Verlauf (z.B. neue DM): frisch, fremd, noch nicht quittiert
+                if (e.neu && e.nachricht.senderId != speicher.eigeneId &&
+                    System.currentTimeMillis() - d.ts < 10 * 60_000 &&
+                    (RosenwegNotfall.istNotfall(chat.id, d.priority) || (chat.id == "notfall" && (d.clear || RosenwegNotfall.istEntwarnung(d.body)))) &&
+                    e.nachricht.rcptSoll < RwQuittung.GELESEN
+                ) {
+                    RosenwegNotfall.pruefe(this, chat, dk.copy(body = e.nachricht.body ?: dk.body), speicher.titel(chat), e.absenderName)
+                }
+            }
+        }
+
+        // 1. Nachholen (aufsteigend ab bekannter Server-ID)
         for (chat0 in chatsNachId.values) {
             var chat = speicher.chat(chat0.id) ?: continue
-            val erstimport = chat.lastServerId == 0L
+            if (chat.lastServerId == 0L) continue   // Erstimport laeuft unten (neueste zuerst)
             try {
                 var seiten = 0
                 while (seiten++ < 20) {
                     val liste = api.verlauf(chat.id, chat.lastServerId)
-                    for (d in liste) {
-                        val dk = klartext(chat, d)
-                        val e = speicher.nimmAuf(chat, dk, ausVerlauf = true, gelesen = erstimport)
-                        geaendert = true
-                        // Notfall auch ueber den Verlauf (z.B. neue DM): frisch, fremd, noch nicht quittiert
-                        if (e.neu && e.nachricht.senderId != speicher.eigeneId &&
-                            System.currentTimeMillis() - d.ts < 10 * 60_000 &&
-                            (RosenwegNotfall.istNotfall(chat.id, d.priority) || (chat.id == "notfall" && (d.clear || RosenwegNotfall.istEntwarnung(d.body)))) &&
-                            e.nachricht.rcptSoll < RwQuittung.GELESEN
-                        ) {
-                            RosenwegNotfall.pruefe(this, chat, dk.copy(body = e.nachricht.body ?: dk.body), speicher.titel(chat), e.absenderName)
-                        }
-                    }
+                    aufnehmen(chat, liste, gelesen = false)
                     chat = speicher.chat(chat.id) ?: break
                     if (liste.size < 500) break
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Verlauf ${chat.id}", e)
+            }
+        }
+
+        // 2a. je unvollstaendigem Chat die neueste (bzw. naechst aeltere) Seite, damit alle Chats sofort Inhalt haben
+        val offen = ArrayList<String>()
+        for (chat0 in chatsNachId.values) {
+            val chat = speicher.chat(chat0.id) ?: continue
+            if (prefs.getBoolean("komplett_${chat.id}", false)) continue
+            try {
+                val seite = api.verlaufSeite(chat.id, speicher.aeltesteServerId(chat.id), VERLAUF_SEITE)
+                aufnehmen(chat, seite.nachrichten, gelesen = true)
+                if (seite.hatAelteres) {
+                    offen.add(chat.id)
+                } else {
+                    prefs.edit().putBoolean("komplett_${chat.id}", true).apply()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Verlauf ${chat.id} (neueste Seite)", e)
+            }
+        }
+        if (geaendert) {
+            refreshMessages()
+            refreshConversations()
+            geaendert = false
+        }
+
+        // 2b. Rest nach unten, seitenweise (aeltere Nachrichten erscheinen beim Hochscrollen, sobald geladen)
+        for (id in offen) {
+            val chat = speicher.chat(id) ?: continue
+            try {
+                var seiten = 0
+                while (seiten++ < VERLAUF_MAX_SEITEN) {
+                    val seite = api.verlaufSeite(chat.id, speicher.aeltesteServerId(chat.id), 500)
+                    aufnehmen(chat, seite.nachrichten, gelesen = true)
+                    if (!seite.hatAelteres || seite.nachrichten.isEmpty()) {
+                        prefs.edit().putBoolean("komplett_${chat.id}", true).apply()
+                        break
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Verlauf ${chat.id} (aeltere Seiten)", e)
             }
         }
         if (geaendert) {
@@ -590,6 +690,9 @@ class MessengerVerbindung : Service() {
     private fun holeBackfill() {
         val k = konto ?: return
         val s = schluessel ?: return
+        // Neuer Geraeteschluessel (z.B. geteiltes Telefon nach Neuanmeldung): DMs, die lokal nur als Chiffrat da sind.
+        // Der Server liest keine DMs; ein anderes Geraet dieser Person muss den Verlauf bestaetigen und nachschieben.
+        if (speicher.hatUnlesbareDms()) verlaufAnfragen(k, s)
         try {
             speicher.speichereBackfill(RosenwegApi(k).backfillHolen(s.geraeteId))
         } catch (e: Exception) {
@@ -625,6 +728,198 @@ class MessengerVerbindung : Service() {
 
     private var inboxGeplant: ScheduledFuture<*>? = null
 
+    // ── Verlaufsanfragen (neues Geraet braucht Bestaetigung durch ein anderes Geraet) ──
+
+    private fun hinweisKanal(nm: NotificationManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(
+                NotificationChannel(KANAL_SICHERHEIT, "Sicherheitshinweise", NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+    }
+
+    private fun zeigeHinweis(
+        id: Int,
+        titel: String,
+        text: String,
+        aktionen: List<Pair<String, PendingIntent>> = emptyList(),
+    ) {
+        val nm = notificationManagerOderNull() ?: return
+        hinweisKanal(nm)
+        val b = NotificationCompat.Builder(this, KANAL_SICHERHEIT)
+            .setSmallIcon(R.drawable.ic_verbindung)
+            .setContentTitle(titel)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+        aktionen.forEach { (name, pi) -> b.addAction(0, name, pi) }
+        try {
+            nm.notify(id, b.build())
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Hinweis nicht anzeigbar", e)
+        }
+    }
+
+    /** Angezeigte Anfragen (Benachrichtigungs-ID = Anfrage-ID.hashCode): nur diese lassen sich entscheiden. */
+    private val angezeigteAnfragen = java.util.concurrent.ConcurrentHashMap<String, RwVerlaufAnfrage>()
+
+    /**
+     * Eigener PendingIntent je Anfrage UND Aktion: die Anfrage-ID steckt in der Data-URI
+     * (rosenweg://verlauf/<id>/confirm|deny), der requestCode ist je ID/Aktion eindeutig, damit eine
+     * zweite Anfrage die Intents der ersten nicht ueberschreibt.
+     */
+    private fun aktionIntent(aktion: String, anfrage: RwVerlaufAnfrage): PendingIntent {
+        val art = if (aktion == AKTION_BESTAETIGEN) "confirm" else "deny"
+        val code = anfrage.id.hashCode() * 2 + (if (art == "confirm") 1 else 0)
+        return PendingIntent.getService(
+            this, code,
+            Intent(this, MessengerVerbindung::class.java).setAction(aktion)
+                .setData(android.net.Uri.parse("rosenweg://verlauf/${android.net.Uri.encode(anfrage.id)}/$art"))
+                .putExtra(EXTRA_ANFRAGE_ID, anfrage.id),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    /** Anderes Geraet fragt nach Verlauf: fester Warntext zuerst, dann Geraet/Zeit/Fingerprint (lokal berechnet). */
+    private fun zeigeAnfrage(a: RwVerlaufAnfrage) {
+        if (a.geraeteId.startsWith("hist-")) return
+        val fp = try {
+            RwFingerprint.kurz(a.pubkey)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Verlaufsanfrage mit ungueltigem Schluessel", e)
+            return
+        }
+        angezeigteAnfragen[a.id] = a
+        val zeit = if (a.erstelltMs > 0) {
+            java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(a.erstelltMs))
+        } else {
+            "?"
+        }
+        val text = "Nur bestätigen, wenn du dich gerade selbst auf einem neuen Gerät angemeldet hast.\n" +
+            "Gerät: ${a.label ?: "unbekannt"}\nZeit: $zeit\nSchlüssel: $fp"
+        zeigeHinweis(
+            a.id.hashCode(), "Neues Gerät will deinen Verlauf sehen", text,
+            listOf(
+                "Bestätigen" to aktionIntent(AKTION_BESTAETIGEN, a),
+                "Ablehnen" to aktionIntent(AKTION_ABLEHNEN, a),
+            )
+        )
+    }
+
+    /**
+     * Knopf in der Benachrichtigung. Die ID aus der Data-URI muss zu Extra UND zu einer wirklich angezeigten
+     * Anfrage passen (sonst wird nachgeladen, sonst abgebrochen). Entscheid mit Besitzbeweis: Server-Nonce,
+     * Signatur ueber Anfrage, Entscheid, Nonce, LOKAL berechneten Fingerprint und eigene Geraete-ID.
+     * Nur nach Bestaetigen: Verlauf NUR an dieses eine Geraet nachschieben.
+     */
+    private fun entscheideAnfrage(id: String, bestaetigen: Boolean) {
+        val k = konto ?: return
+        val s = schluessel ?: return
+        val a = angezeigteAnfragen[id]
+            ?: try {
+                RosenwegApi(k).offeneAnfragen(s.geraeteId).firstOrNull { it.id == id }
+            } catch (e: Exception) {
+                Log.w(TAG, "offene Verlaufsanfragen nicht abrufbar", e)
+                null
+            }
+        if (a == null || a.id != id) {
+            Log.w(TAG, "Verlaufsanfrage $id unbekannt - keine Entscheidung")
+            notificationManagerOderNull()?.cancel(id.hashCode())
+            return
+        }
+        notificationManagerOderNull()?.cancel(a.id.hashCode())
+        try {
+            val api = RosenwegApi(k)
+            val fp = RwFingerprint.kurz(a.pubkey)
+            val nonce = api.anfrageChallenge(a.id, s.geraeteId)
+            val text = RwFingerprint.entscheidText(a.id, if (bestaetigen) "confirm" else "deny", nonce, fp, s.geraeteId)
+            api.anfrageEntscheiden(a.id, s.geraeteId, bestaetigen, nonce, RwGeraeteSignatur.signiere(s.geraeteId, text))
+            angezeigteAnfragen.remove(a.id)
+            if (bestaetigen) schiebeBackfill(nur = a)
+        } catch (e: Exception) {
+            Log.w(TAG, "Verlaufsanfrage nicht entschieden", e)
+            zeigeHinweis(a.id.hashCode(), "Verlaufsanfrage", "Die Anfrage ist nicht mehr offen oder nicht erreichbar.")
+        }
+    }
+
+    /** Offene Anfragen anderer Geraete holen (nach Verbindungsaufbau, falls das Inbox-Ereignis verpasst wurde). */
+    private fun pruefeOffeneAnfragen() {
+        val k = konto ?: return
+        val s = schluessel ?: return
+        try {
+            RosenwegApi(k).offeneAnfragen(s.geraeteId).forEach { zeigeAnfrage(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "offene Verlaufsanfragen nicht abrufbar", e)
+        }
+    }
+
+    /** Dieses (neue) Geraet: Verlauf anfragen und Stand anzeigen; ohne anderes Geraet klar sagen, was nicht geht. */
+    private fun verlaufAnfragen(k: RosenwegKonto, s: RwGeraeteSchluessel) {
+        val prefs = getSharedPreferences("rosenweg_verlauf_${k.userId}", MODE_PRIVATE)
+        try {
+            val e = RosenwegApi(k).verlaufAnfragen(s.geraeteId)
+            when (e.status) {
+                "open" -> {
+                    val fp = RwFingerprint.kurz(s.oeffentlichRoh)   // eigener Schluessel, lokal berechnet
+                    if (prefs.getString("anfrage_gezeigt", null) != e.anfrage?.id) {
+                        prefs.edit().putString("anfrage_gezeigt", e.anfrage?.id).apply()
+                        zeigeHinweis(
+                            NOTIF_WARTEN, "Verlauf",
+                            "Warte auf Bestätigung durch dein anderes Gerät …\nSchlüssel: $fp"
+                        )
+                    }
+                }
+                "none" -> if (prefs.getString("anfrage_gezeigt", null) != "none") {
+                    prefs.edit().putString("anfrage_gezeigt", "none").apply()
+                    zeigeHinweis(
+                        NOTIF_WARTEN, "Verlauf nicht wiederherstellbar",
+                        "Auf keinem anderen Gerät von dir bist du angemeldet. " +
+                            "Alte Einzelchats können nicht wiederhergestellt werden. " +
+                            "Gruppen und Kanäle sind vollständig."
+                    )
+                }
+            }
+        } catch (e: RosenwegApi.HttpFehler) {
+            Log.w(TAG, "Verlaufsanfrage abgelehnt (${e.code})", e)
+        } catch (e: Exception) {
+            Log.w(TAG, "Verlaufsanfrage nicht gesendet", e)
+        }
+    }
+
+    /** Entscheid (auch von Ablauf) ueber eine Anfrage: alle Geraete erhalten einen Hinweis. */
+    private fun verlaufEntschieden(entscheid: String, a: RwVerlaufAnfrage) {
+        val meins = a.geraeteId == schluessel?.geraeteId
+        val geraet = "Gerät: ${a.label ?: "unbekannt"}"
+        notificationManagerOderNull()?.cancel(a.id.hashCode())   // offene Frage auf anderen Geraeten wegnehmen
+        when (entscheid) {
+            "confirmed" -> {
+                val text = if (meins) {
+                    "Dein Verlauf wird übertragen."
+                } else {
+                    "Verlauf für ein neues Gerät bestätigt. $geraet"
+                }
+                zeigeHinweis(NOTIF_WARTEN, "Verlauf bestätigt", text)
+                if (meins) {
+                    for (verzoegerung in BACKFILL_VERZOEGERUNGEN_MS) {
+                        arbeiter.schedule({ holeBackfill() }, verzoegerung, TimeUnit.MILLISECONDS)
+                    }
+                }
+            }
+            "denied" -> zeigeHinweis(
+                NOTIF_WARTEN, "Verlauf abgelehnt",
+                if (meins) "Es wird nichts übertragen." else "Verlaufsanfrage abgelehnt. $geraet"
+            )
+            "expired" -> zeigeHinweis(
+                NOTIF_WARTEN, "Verlaufsanfrage abgelaufen",
+                if (meins) {
+                    "Es wurde nichts übertragen. Beim nächsten Verbinden kannst du erneut anfragen."
+                } else {
+                    "Verlaufsanfrage abgelaufen. $geraet"
+                }
+            )
+        }
+    }
+
     private fun notificationManagerOderNull() = getSystemService(NotificationManager::class.java)
 
     private var backfillGeschoben = 0L
@@ -634,64 +929,127 @@ class MessengerVerbindung : Service() {
      * Geraete des Gegenuebers (zuletzt gesehen < 45 Tage) neu verschluesseln und unter
      * /api/link/backfill ablegen. Wasserzeichen je (Chat, Geraet); hoechstens stuendlich.
      */
-    private fun schiebeBackfill() {
+    private fun schiebeBackfill(nur: RwVerlaufAnfrage? = null) {
         val jetzt = System.currentTimeMillis()
-        if (jetzt - backfillGeschoben < 60 * 60_000) return
-        backfillGeschoben = jetzt
+        // nur != null: gerade bestaetigt, NUR an dieses eine Geraet (und diesen Schluessel) nachschieben
+        if (nur == null) {
+            if (jetzt - backfillGeschoben < BACKFILL_INTERVALL_MS) return
+            backfillGeschoben = jetzt
+        }
         val k = konto ?: return
         val s = schluessel ?: return
         val api = RosenwegApi(k)
-        val grenze = jetzt - 45L * 24 * 60 * 60_000
         val prefs = getSharedPreferences("rosenweg_backfill_${k.userId}", MODE_PRIVATE)
-        val eigene = try {
-            api.eigeneGeraete().filter { it.deviceId != s.geraeteId && (it.lastSeen == null || it.lastSeen >= grenze) }
-        } catch (e: Exception) {
-            Log.w(TAG, "eigene Geraete nicht abrufbar", e)
-            emptyList()
-        }
+        val eigene = eigeneZiele(api, s.geraeteId, jetzt, nur)
         for (chat in chatsNachId.values.filter { it.kind == "dm" }) {
             val partner = speicher.dmPartner(chat)
-            val fremde = try {
-                partner?.let { geraeteVon(it) }?.filter { it.lastSeen == null || it.lastSeen >= grenze } ?: emptyList()
-            } catch (e: Exception) {
-                Log.w(TAG, "Geraete des Gegenuebers nicht abrufbar", e)
-                emptyList()
-            }
+            val fremde = if (nur != null) emptyList() else fremdeZiele(partner, jetzt)
             // je Geraet gilt der neueste Schluessel (Server liefert aufsteigend nach added_at)
             val ziele = (eigene + fremde).reversed().distinctBy { it.deviceId }.filter { it.deviceId != s.geraeteId }
-            if (ziele.isEmpty()) continue
             val lesbar = speicher.lesbareDms(chat.id)
-            val maxId = lesbar.maxOfOrNull { it.serverId ?: 0L } ?: continue
+            val maxId = lesbar.maxOfOrNull { it.serverId ?: 0L }
+            if (ziele.isEmpty() || maxId == null) continue
             for (ziel in ziele) {
-                val wmKey = "${chat.id}|${ziel.deviceId}"
-                val wm = prefs.getLong(wmKey, 0L)
-                if (wm >= maxId) continue
-                val offen = lesbar.filter { (it.serverId ?: 0L) > wm }
-                try {
-                    for (teil in offen.chunked(200)) {
-                        val eintraege = teil.mapNotNull { m ->
-                            val buendel = try {
-                                RwKrypto.verschluessele(m.plain ?: return@mapNotNull null, mapOf(ziel.deviceId to ziel.pubkey))
-                            } catch (_: Exception) {
-                                return@mapNotNull null
-                            }
-                            buildJsonObject {
-                                put("convId", chat.id)
-                                put("origMsgId", m.serverId)
-                                put("senderId", m.senderId)
-                                put("createdAt", java.time.Instant.ofEpochMilli(m.ts).toString())
-                                put("ciphertext", parseJson(buendel)!!)
-                            }
-                        }
-                        if (eintraege.isNotEmpty()) api.backfillSenden(ziel.deviceId, JsonArray(eintraege).toString())
-                    }
-                    prefs.edit().putLong(wmKey, maxId).apply()
-                    Log.i(TAG, "Verlauf ${chat.id}: ${offen.size} DMs fuer Geraet ${ziel.deviceId.take(12)}… abgelegt")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Verlauf fuer Geraet ${ziel.deviceId.take(12)}… nicht abgelegt", e)
-                }
+                val besitzer = if (eigene.any { it.deviceId == ziel.deviceId }) k.userId else partner
+                if (besitzer != null) backfillFuerZiel(api, prefs, chat, ziel, besitzer, lesbar, maxId, nur)
             }
         }
+    }
+
+    private fun backfillZielGeeignet(g: RwGeraet, jetzt: Long): Boolean =
+        !g.deviceId.startsWith("hist-") && (g.lastSeen == null || g.lastSeen >= jetzt - BACKFILL_AKTIV_MS)
+
+    private fun eigeneZiele(
+        api: RosenwegApi,
+        eigeneId: String,
+        jetzt: Long,
+        nur: RwVerlaufAnfrage?,
+    ): List<RwGeraet> = try {
+        api.eigeneGeraete().filter {
+            it.deviceId != eigeneId && backfillZielGeeignet(it, jetzt) &&
+                (nur == null || (it.deviceId == nur.geraeteId && it.pubkey == nur.pubkey))
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "eigene Geraete nicht abrufbar", e)
+        emptyList()
+    }
+
+    private fun fremdeZiele(partner: String?, jetzt: Long): List<RwGeraet> = try {
+        partner?.let { geraeteVon(it) }?.filter { backfillZielGeeignet(it, jetzt) } ?: emptyList()
+    } catch (e: Exception) {
+        Log.w(TAG, "Geraete des Gegenuebers nicht abrufbar", e)
+        emptyList()
+    }
+
+    @Suppress("LongParameterList")
+    private fun backfillFuerZiel(
+        api: RosenwegApi,
+        prefs: android.content.SharedPreferences,
+        chat: RwChat,
+        ziel: RwGeraet,
+        besitzer: String,
+        lesbar: List<RwMessage>,
+        maxId: Long,
+        nur: RwVerlaufAnfrage?,
+    ) {
+        // Schluessel gehoert zum Wasserzeichen: gleiche Geraete-ID mit NEUEM Schluessel (geteiltes Telefon)
+        // braucht den Verlauf erneut
+        val wmKey = "${chat.id}|${ziel.deviceId}|${ziel.pubkey.takeLast(WM_SCHLUESSEL_ZEICHEN)}"
+        val wm = prefs.getLong(wmKey, 0L)
+        if (wm >= maxId) return
+        // Direkt vor dem Verschluesseln: aktueller Schluessel des Zielgeraets frisch vom Server noch derselbe
+        // (bei Bestaetigung zusaetzlich: lokal berechneter Fingerprint gleich dem bestaetigten)?
+        if (!schluesselUnveraendert(api, besitzer, ziel, nur)) {
+            Log.w(TAG, "Schluessel von ${ziel.deviceId.take(LOG_ID_ZEICHEN)}… hat sich geaendert - kein Nachschieben")
+            return
+        }
+        val offen = lesbar.filter { (it.serverId ?: 0L) > wm }
+        try {
+            for (teil in offen.chunked(BACKFILL_PAKET)) {
+                val eintraege = teil.mapNotNull { backfillEintrag(chat, it, ziel) }
+                if (eintraege.isNotEmpty()) {
+                    api.backfillSenden(ziel.deviceId, ziel.pubkey, JsonArray(eintraege).toString())
+                }
+            }
+            prefs.edit().putLong(wmKey, maxId).apply()
+            val kurz = ziel.deviceId.take(LOG_ID_ZEICHEN)
+            Log.i(TAG, "Verlauf ${chat.id}: ${offen.size} DMs fuer Geraet $kurz… abgelegt")
+        } catch (e: Exception) {
+            Log.w(TAG, "Verlauf fuer Geraet ${ziel.deviceId.take(LOG_ID_ZEICHEN)}… nicht abgelegt", e)
+        }
+    }
+
+    private fun backfillEintrag(chat: RwChat, m: RwMessage, ziel: RwGeraet): kotlinx.serialization.json.JsonObject? {
+        val klar = m.plain ?: return null
+        val buendel = try {
+            RwKrypto.verschluessele(klar, mapOf(ziel.deviceId to ziel.pubkey))
+        } catch (_: Exception) {
+            return null
+        }
+        return buildJsonObject {
+            put("convId", chat.id)
+            put("origMsgId", m.serverId)
+            put("senderId", m.senderId)
+            put("createdAt", java.time.Instant.ofEpochMilli(m.ts).toString())
+            put("ciphertext", parseJson(buendel)!!)
+        }
+    }
+
+    private fun schluesselUnveraendert(
+        api: RosenwegApi,
+        besitzer: String,
+        ziel: RwGeraet,
+        nur: RwVerlaufAnfrage?,
+    ): Boolean {
+        val frisch = try {
+            api.schluessel(besitzer).reversed().distinctBy { it.deviceId }
+                .firstOrNull { it.deviceId == ziel.deviceId }?.pubkey
+        } catch (e: Exception) {
+            Log.w(TAG, "Schluessel nicht abrufbar", e)
+            null
+        }
+        return frisch != null && frisch == ziel.pubkey &&
+            (nur == null || RwFingerprint.kurz(frisch) == RwFingerprint.kurz(nur.pubkey))
     }
 
     /** Geraeteschluessel eines Benutzers (hoechstens 1 min zwischengespeichert, neuester je Geraet). */
@@ -820,6 +1178,8 @@ class MessengerVerbindung : Service() {
                             notificationManagerOderNull()?.cancel(chat.threadId.hashCode())
                             refreshConversations()
                         }
+                        is RwInbox.VerlaufAnfrage -> zeigeAnfrage(i.anfrage)
+                        is RwInbox.VerlaufEntscheid -> arbeiter.execute { verlaufEntschieden(i.entscheid, i.anfrage) }
                         // neues/entferntes Gespraech: (entprellt) Token + Gespraeche neu, neu verbinden
                         RwInbox.Gespraeche -> {
                             inboxGeplant?.cancel(false)

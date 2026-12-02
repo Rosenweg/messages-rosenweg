@@ -108,7 +108,10 @@ object RosenwegAbmeldung {
         // 5. Schluessel im AndroidKeyStore (Geraeteschluessel, Verpackungsschluessel)
         try {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            ks.aliases().toList().filter { it.startsWith("rw_dm_") || it == RosenwegPrivatAnmeldung.ALIAS }.forEach { ks.deleteEntry(it) }
+            ks.aliases().toList().filter {
+                it.startsWith("rw_dm_") || it.startsWith(RwGeraeteSignatur.PRAEFIX) ||
+                    it == RosenwegPrivatAnmeldung.ALIAS
+            }.forEach { ks.deleteEntry(it) }
         } catch (e: Exception) {
             Log.w(TAG, "Keystore", e)
         }

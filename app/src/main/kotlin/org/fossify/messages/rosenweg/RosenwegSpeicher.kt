@@ -165,6 +165,14 @@ class RosenwegSpeicher private constructor(context: Context) {
     fun lesbareDms(chatId: String): List<RwMessage> =
         dao.nachrichten(chatId).filter { it.serverId != null && it.plain != null && !it.deleted }
 
+    /** Gibt es DMs, die vom Server kamen, aber (noch) nicht entschluesselt werden konnten? */
+    fun hatUnlesbareDms(): Boolean = dao.chats().filter { it.kind == "dm" }.any { chat ->
+        dao.nachrichten(chat.id).any { it.serverId != null && it.body == null && it.ciphertext != null && !it.deleted }
+    }
+
+    /** Kleinste Server-ID der lokal vorhandenen Nachrichten eines Chats (null: keine). */
+    fun aeltesteServerId(chatId: String): Long? = dao.nachrichten(chatId).mapNotNull { it.serverId }.minOrNull()
+
     /** Anderer Benutzer auf dem geteilten Telefon: alles Rosenweg-Lokale loeschen. */
     fun allesLoeschen(): Unit = synchronized(sperre) {
         dao.chats().forEach {

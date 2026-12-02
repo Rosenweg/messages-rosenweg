@@ -232,6 +232,14 @@ fun parseLiveNachricht(topic: String, payload: String, jetztMs: Long = System.cu
     )
 }
 
+/** Eine Verlaufsseite (neueste zuerst angefragt, aufsteigend geliefert) und ob noch aeltere existieren. */
+data class RwVerlaufSeite(val nachrichten: List<RwNachrichtDaten>, val hatAelteres: Boolean)
+
+fun parseVerlaufSeite(text: String): RwVerlaufSeite {
+    val hat = (parseJson(text) as? JsonObject)?.bool("hasMore") == true
+    return RwVerlaufSeite(parseVerlauf(text), hat)
+}
+
 fun parseVerlauf(text: String): List<RwNachrichtDaten> {
     val o = parseJson(text) as? JsonObject ?: return emptyList()
     return o.arr("messages")?.mapNotNull { e ->
@@ -610,12 +618,118 @@ sealed class RwInbox {
 
     /** auf einem anderen Geraet gelesen → nur ungelesen zuruecksetzen */
     data class Gelesen(val convId: String, val lastReadMsgId: Long?) : RwInbox()
+
+    /** Ein neues Geraet/ein neuer Schluessel dieser Person fragt nach Verlauf → bestaetigen oder ablehnen */
+    data class VerlaufAnfrage(val anfrage: RwVerlaufAnfrage) : RwInbox()
+
+    /** Entscheid ueber eine Verlaufsanfrage: confirmed | denied | expired */
+    data class VerlaufEntscheid(val entscheid: String, val anfrage: RwVerlaufAnfrage) : RwInbox()
 }
+
+/** Verlaufsanfrage eines Geraets; label ist bereinigt (RwText.sicher). Fingerprint IMMER lokal aus pubkey berechnen. */
+data class RwVerlaufAnfrage(
+    val id: String,
+    val geraeteId: String,
+    val label: String?,
+    val pubkey: String,
+    val erstelltMs: Long,
+    val status: String,
+)
+
+/** Ergebnis von POST /api/link/requests: status none | open | confirmed */
+data class RwAnfrageErgebnis(val status: String, val anfrage: RwVerlaufAnfrage?)
+
+/** Kurzform des Schluessel-Fingerabdrucks: SHA-256 des rohen Schluessels, 16 Hex in 4er-Gruppen (wie Server/PWA). */
+object RwFingerprint {
+    private const val FP_HEX = 16
+    private const val FP_GRUPPE = 4
+
+    fun kurz(pubkeyB64: String): String {
+        val h = java.security.MessageDigest.getInstance("SHA-256").digest(Base64.getDecoder().decode(pubkeyB64))
+            .joinToString("") { "%02X".format(it) }.substring(0, FP_HEX)
+        return h.chunked(FP_GRUPPE).joinToString(" ")
+    }
+
+    /** Zu signierender Text einer Entscheidung (identisch zu message-store/history.js) */
+    fun entscheidText(anfrageId: String, entscheid: String, nonce: String, fingerprint: String, geraeteId: String) =
+        listOf("rw-history-decision-v1", anfrageId, entscheid, nonce, fingerprint, geraeteId).joinToString("|")
+}
+
+/**
+ * Beweis des Besitzes des E2E-Geraeteschluessels beim nachtraeglichen Hinterlegen des Signaturschluessels
+ * (identisch zu message-store/history.js): key = HKDF-SHA256(shared, salt = nonce, info = "rw-sig-bind-key-v1"),
+ * mac = HMAC-SHA256(key, "rw-sig-bind-v1|<deviceId>|<sigPubkey>|<nonce>") in Base64.
+ */
+object RwSigBind {
+    fun beweis(shared: ByteArray, nonce: String, geraeteId: String, sigPubkey: String): String {
+        val key = RwKrypto.hkdf(
+            shared, nonce.toByteArray(Charsets.UTF_8), "rw-sig-bind-key-v1".toByteArray(Charsets.UTF_8)
+        )
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"))
+        val text = "rw-sig-bind-v1|$geraeteId|$sigPubkey|$nonce"
+        return RwKrypto.b64(mac.doFinal(text.toByteArray(Charsets.UTF_8)))
+    }
+}
+
+/** Anzeigetext aus Fremdeingabe (z. B. Geraetename): Steuer-, Format- (Bidi), Zeilentrenner-Zeichen raus, kuerzen. */
+object RwText {
+    private val VERBOTENE_TYPEN = setOf(
+        Character.CONTROL.toInt(), Character.FORMAT.toInt(),
+        Character.LINE_SEPARATOR.toInt(), Character.PARAGRAPH_SEPARATOR.toInt(),
+    )
+
+    fun sicher(text: String?, max: Int = 40): String? {
+        if (text == null) return null
+        val sb = StringBuilder()
+        var n = 0
+        var i = 0
+        while (i < text.length && n < max) {
+            val cp = text.codePointAt(i)
+            i += Character.charCount(cp)
+            if (Character.getType(cp) in VERBOTENE_TYPEN) continue
+            sb.appendCodePoint(cp)
+            n++
+        }
+        return sb.toString().trim().ifEmpty { null }
+    }
+}
+
+private fun zeitOderNull(iso: String): Long? = try {
+    Instant.parse(iso).toEpochMilli()
+} catch (_: java.time.format.DateTimeParseException) {
+    null
+}
+
+fun parseVerlaufAnfrage(o: JsonObject): RwVerlaufAnfrage? {
+    val id = o.str("id") ?: return null
+    val geraet = o.str("deviceId") ?: return null
+    return RwVerlaufAnfrage(
+        id = id,
+        geraeteId = geraet,
+        label = RwText.sicher(o.str("label")),
+        pubkey = o.str("pubkey") ?: return null,
+        erstelltMs = o.str("createdAt")?.let { zeitOderNull(it) } ?: 0L,
+        status = o.str("status") ?: "open",
+    )
+}
+
+fun parseAnfrageErgebnis(text: String): RwAnfrageErgebnis {
+    val o = parseJson(text) as? JsonObject ?: return RwAnfrageErgebnis("none", null)
+    return RwAnfrageErgebnis(o.str("status") ?: "none", (o["request"] as? JsonObject)?.let { parseVerlaufAnfrage(it) })
+}
+
+fun parseOffeneAnfragen(text: String): List<RwVerlaufAnfrage> =
+    ((parseJson(text) as? JsonObject)?.arr("requests") ?: emptyList())
+        .mapNotNull { (it as? JsonObject)?.let(::parseVerlaufAnfrage) }
 
 fun parseInbox(payload: String): RwInbox {
     val o = parseJson(payload) as? JsonObject ?: return RwInbox.Gespraeche
     return when (o.str("type")) {
         "read" -> o.str("convId")?.let { RwInbox.Gelesen(it, o.lng("lastReadMsgId")) } ?: RwInbox.Gespraeche
+        "history-request" -> parseVerlaufAnfrage(o)?.let { RwInbox.VerlaufAnfrage(it) } ?: RwInbox.Gespraeche
+        "history-decided" -> parseVerlaufAnfrage(o)?.let { RwInbox.VerlaufEntscheid(o.str("decision") ?: "", it) }
+            ?: RwInbox.Gespraeche
         else -> RwInbox.Gespraeche
     }
 }
